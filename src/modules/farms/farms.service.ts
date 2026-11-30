@@ -109,6 +109,10 @@ export class FarmsService {
     }
     const farm = await this.findOne(farmId, userId, role);
     const updatedOwnerId = dto.ownerId || farm.ownerId;
+    if (dto.ownerId && dto.ownerId !== farm.ownerId) {
+      // Drop preloaded relation so TypeORM persists the new ownerId instead of overwriting it with the stale owner object.
+      delete (farm as Partial<Farm>).owner;
+    }
     Object.assign(farm, {
       ...dto,
       ownerId: updatedOwnerId,
@@ -133,8 +137,10 @@ export class FarmsService {
       throw new NotFoundException('Không tìm thấy tài khoản MANAGER hợp lệ!');
     }
     const farm = await this.findOne(farmId, userId, role);
+    delete (farm as Partial<Farm>).owner;
     farm.ownerId = managerId;
     const saved = await this.farms.save(farm);
+    saved.owner = sanitizeUser(manager) as unknown as User;
     await this.ponds.update({ farmId }, { userId: managerId });
     return saved;
   }
@@ -150,6 +156,7 @@ export class FarmsService {
       throw new ConflictException('Trại nuôi hiện chưa được phân công cho Manager nào!');
     }
     farm.ownerId = null;
+    farm.owner = null as unknown as User;
     const saved = await this.farms.save(farm);
     await this.ponds.update({ farmId }, { userId });
     return saved;

@@ -1,4 +1,4 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   IsBoolean,
   IsDateString,
@@ -33,7 +33,14 @@ export class QueryAlertDto {
   deviceId?: string;
 
   @IsOptional()
-  @Type(() => Boolean)
+  @Transform(({ obj, key }) => {
+    // Read raw input before enableImplicitConversion coerces "false" to true.
+    const raw = (obj as Record<string, unknown> | undefined)?.[key];
+    if (raw === undefined || raw === null || raw === '') return undefined;
+    if (raw === true || raw === 'true' || raw === '1') return true;
+    if (raw === false || raw === 'false' || raw === '0') return false;
+    return raw;
+  })
   @IsBoolean()
   isResolved?: boolean;
 

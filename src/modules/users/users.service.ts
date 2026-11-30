@@ -19,7 +19,9 @@ import * as bcrypt from 'bcrypt';
 import { Role } from '../../common/enums/role.enum.js';
 import { LoginLockoutService } from '../../common/redis/login-lockout.service.js';
 import {
+  AdminSanitizedUser,
   sanitizeUser as sanitizeUserUtil,
+  sanitizeUserForAdmin as sanitizeUserForAdminUtil,
   SanitizedUser,
 } from '../../common/utils/sanitize-user.util.js';
 
@@ -149,6 +151,10 @@ export class UsersService {
     return sanitizeUserUtil(user);
   }
 
+  sanitizeUserForAdmin(user: User): AdminSanitizedUser<User> {
+    return sanitizeUserForAdminUtil(user);
+  }
+
   // Tìm người dùng theo số điện thoại
   async findByPhoneNumber(
     phoneNumber: string,
@@ -209,7 +215,7 @@ export class UsersService {
 
   // Lấy danh sách tất cả người dùng (hỗ trợ tìm kiếm, lọc theo vai trò, phân trang)
   async findAll(query: FindUsersQueryDto, actorId?: string, actorRole?: Role): Promise<{
-    data: SanitizedUser<User>[];
+    data: AdminSanitizedUser<User>[];
     total: number;
     page: number;
     limit: number;
@@ -249,7 +255,7 @@ export class UsersService {
         .take(limit)
         .getManyAndCount();
       return {
-        data: users.map((u) => this.sanitizeUser(u)),
+        data: users.map((u) => this.sanitizeUserForAdmin(u)),
         total,
         page,
         limit,
@@ -286,7 +292,7 @@ export class UsersService {
     });
 
     return {
-      data: users.map((u) => this.sanitizeUser(u)),
+      data: users.map((u) => this.sanitizeUserForAdmin(u)),
       total,
       page,
       limit,

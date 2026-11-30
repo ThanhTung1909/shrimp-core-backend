@@ -29,3 +29,24 @@ export function sanitizeUser<T extends object>(
 
   return safeUser as SanitizedUser<T>;
 }
+
+export type AdminSanitizedUser<T> = SanitizedUser<T> & { isLocked?: boolean };
+
+export function sanitizeUserForAdmin<T extends object & { isLocked?: boolean }>(
+  user: T,
+): AdminSanitizedUser<T>;
+export function sanitizeUserForAdmin<T extends object & { isLocked?: boolean }>(
+  user: T | null | undefined,
+): AdminSanitizedUser<T> | undefined;
+export function sanitizeUserForAdmin<T extends object & { isLocked?: boolean }>(
+  user: T | null | undefined,
+): AdminSanitizedUser<T> | undefined {
+  if (!user || typeof user !== 'object') {
+    return undefined;
+  }
+
+  return {
+    ...sanitizeUser(user),
+    isLocked: Boolean(user.isLocked),
+  };
+}

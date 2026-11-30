@@ -26,7 +26,7 @@ import { AdminUpdateUserDto } from './dto/admin-update-user.dto.js';
 import { CreateUserDto } from './dto/create-user.dto.js';
 import { FindUsersQueryDto } from './dto/find-users-query.dto.js';
 import { UnlockUserDto } from './dto/unlock-user.dto.js';
-import { SanitizedUser } from '../../common/utils/sanitize-user.util.js';
+import { AdminSanitizedUser, SanitizedUser } from '../../common/utils/sanitize-user.util.js';
 
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from '@nestjs/swagger';
 
@@ -90,7 +90,7 @@ export class UsersController {
     @CurrentUser('userId') actorId: string,
     @CurrentUser('role') actorRole: Role,
   ): Promise<{
-    data: SanitizedUser<User>[];
+    data: AdminSanitizedUser<User>[];
     total: number;
     page: number;
     limit: number;
@@ -126,7 +126,7 @@ export class UsersController {
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser('userId') currentUserId: string,
     @CurrentUser('role') role: Role,
-  ): Promise<SanitizedUser<User>> {
+  ): Promise<SanitizedUser<User> | AdminSanitizedUser<User>> {
     const normalizedRole = role ? String(role).toUpperCase() : '';
     if (normalizedRole !== Role.ADMIN && normalizedRole !== Role.MANAGER && currentUserId !== id) {
       throw new ForbiddenException(
@@ -139,6 +139,9 @@ export class UsersController {
     }
     if (normalizedRole === Role.MANAGER) {
       await this.usersService.assertManagerCanManageUser(currentUserId, user);
+    }
+    if (normalizedRole === Role.ADMIN || normalizedRole === Role.MANAGER) {
+      return this.usersService.sanitizeUserForAdmin(user);
     }
     return this.usersService.sanitizeUser(user);
   }

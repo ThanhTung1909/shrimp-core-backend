@@ -262,6 +262,10 @@ export class TelemetryGateway
     }
 
     await client.leave(`pond:${pondId}`);
+    const normalizedPondId = pondId.trim().toLowerCase();
+    if (normalizedPondId !== pondId) {
+      await client.leave(`pond:${normalizedPondId}`);
+    }
     this.logger.log(`[WS Unsubscribe] Client ${client.id} đã rời room: pond:${pondId}`);
 
     return {
@@ -404,6 +408,11 @@ export class TelemetryGateway
           const authenticated = socket.data?.user;
           if (!authenticated?.userId || !allowedIds.has(authenticated.userId) ||
               !socket.rooms.has(`user:${authenticated.userId}`) || socket.connected === false) return;
+          const requiresPondSubscription = event === 'telemetry:new';
+          const isSubscribedToPond =
+            socket.rooms.has(`pond:${pondId}`) ||
+            socket.rooms.has(`pond:${normalizedPondId}`);
+          if (requiresPondSubscription && !isSubscribedToPond) return;
           let lookup = identities.get(authenticated.userId);
           if (!lookup) {
             lookup = this.usersService.findById(authenticated.userId);

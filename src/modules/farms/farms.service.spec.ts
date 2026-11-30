@@ -109,4 +109,69 @@ describe('FarmsService', () => {
     expectSanitized(farmPonds[0].user);
     expectSanitized(farmPonds[0].farmerAssignments[0].farmer);
   });
+
+  it('clears stale owner relation when assigning a new manager and returns sanitized new owner', async () => {
+    const { service, farms, ponds, users } = setup();
+    const oldOwner = { userId: 'manager-a', fullName: 'Manager A', role: Role.MANAGER };
+    const newManager = {
+      userId: 'manager-b',
+      fullName: 'Manager B',
+      role: Role.MANAGER,
+      passwordHash: 'secret-hash',
+      fcmToken: 'secret-fcm',
+      tokenVersion: 2,
+      isLocked: false,
+      mustChangePassword: false,
+    };
+    farms.findOne.mockResolvedValue({ farmId: 'farm-1', ownerId: 'manager-a', owner: oldOwner });
+    users.findOneBy.mockResolvedValue(newManager);
+    farms.save.mockImplementation(async (value: any) => ({ ...value }));
+
+    const result = await service.assignManager('farm-1', 'manager-b', 'admin-id', Role.ADMIN);
+
+    expect(farms.save).toHaveBeenCalledWith(
+      expect.not.objectContaining({ owner: oldOwner }),
+    );
+    expect(farms.save.mock.calls[0][0].ownerId).toBe('manager-b');
+    expect(result.ownerId).toBe('manager-b');
+    expect(result.owner).toMatchObject({ userId: 'manager-b', fullName: 'Manager B', role: Role.MANAGER });
+    expect(result.owner).not.toHaveProperty('passwordHash');
+    expect(result.owner).not.toHaveProperty('fcmToken');
+    expect(result.owner).not.toHaveProperty('tokenVersion');
+    expect(result.owner).not.toHaveProperty('isLocked');
+    expect(result.owner).not.toHaveProperty('mustChangePassword');
+    expect(ponds.update).toHaveBeenCalledWith({ farmId: 'farm-1' }, { userId: 'manager-b' });
+  });
+
+  it('clears stale owner relation when revoking a manager', async () => {
+    const { service, farms, ponds } = setup();
+    const oldOwner = { userId: 'manager-a', fullName: 'Manager A', role: Role.MANAGER };
+    farms.findOne.mockResolvedValue({ farmId: 'farm-1', ownerId: 'manager-a', owner: oldOwner });
+    farms.save.mockImplementation(async (value: any) => ({ ...value }));
+
+    const result = await service.revokeManager('farm-1', 'admin-id', Role.ADMIN);
+
+    expect(farms.save).toHaveBeenCalledWith(
+      expect.objectContaining({ farmId: 'farm-1', ownerId: null, owner: null }),
+    );
+    expect(result.ownerId).toBeNull();
+    expect(result.owner).toBeNull();
+    expect(ponds.update).toHaveBeenCalledWith({ farmId: 'farm-1' }, { userId: 'admin-id' });
+  });
+
+  it('clears stale owner relation when update changes ownerId', async () => {
+    const { service, farms, ponds } = setup();
+    const oldOwner = { userId: 'manager-a', fullName: 'Manager A', role: Role.MANAGER };
+    farms.findOne.mockResolvedValue({ farmId: 'farm-1', ownerId: 'manager-a', owner: oldOwner });
+    farms.save.mockImplementation(async (value: any) => ({ ...value }));
+
+    const result = await service.update('farm-1', { ownerId: 'manager-b' }, 'admin-id', Role.ADMIN);
+
+    expect(farms.save).toHaveBeenCalledWith(
+      expect.not.objectContaining({ owner: oldOwner }),
+    );
+    expect(farms.save.mock.calls[0][0].ownerId).toBe('manager-b');
+    expect(result.ownerId).toBe('manager-b');
+    expect(ponds.update).toHaveBeenCalledWith({ farmId: 'farm-1' }, { userId: 'manager-b' });
+  });
 });

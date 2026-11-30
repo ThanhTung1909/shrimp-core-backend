@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, NotFoundException, ValidationPipe } from '@nestjs/common';
 import { validate } from 'class-validator';
 import { AlertLevel } from '../../common/enums/alert-level.enum.js';
 import { AlertStatus } from '../../common/enums/alert-status.enum.js';
@@ -251,6 +251,31 @@ describe('AlertsService', () => {
           expect.objectContaining({ property: 'startDate' }),
           expect.objectContaining({ property: 'endDate' }),
         ]),
+      );
+    });
+
+    it('correctly parses string boolean query params under ValidationPipe with enableImplicitConversion', async () => {
+      const pipe = new ValidationPipe({
+        whitelist: true,
+        transform: true,
+        transformOptions: { enableImplicitConversion: true },
+      });
+      const meta = { type: 'query', metatype: QueryAlertDto } as const;
+
+      const unresolved = await pipe.transform({ isResolved: 'false' }, meta);
+      expect(unresolved.isResolved).toBe(false);
+
+      const resolved = await pipe.transform({ isResolved: 'true' }, meta);
+      expect(resolved.isResolved).toBe(true);
+
+      const empty = await pipe.transform({ isResolved: '' }, meta);
+      expect(empty.isResolved).toBeUndefined();
+
+      const omitted = await pipe.transform({}, meta);
+      expect(omitted.isResolved).toBeUndefined();
+
+      await expect(pipe.transform({ isResolved: 'not-a-bool' }, meta)).rejects.toThrow(
+        BadRequestException,
       );
     });
   });
