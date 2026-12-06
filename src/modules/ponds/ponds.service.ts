@@ -115,6 +115,14 @@ export class PondsService {
     const result: Record<string, unknown> = {
       ...pond,
       ...(pond.user ? { user: sanitizeUser(pond.user) } : {}),
+      ...(pond.farm
+        ? {
+            farm: {
+              farmId: pond.farm.farmId,
+              farmName: pond.farm.farmName,
+            },
+          }
+        : {}),
     };
     if (this.assignmentRepo && currentUserRole === Role.FARMER) {
       delete result.farmerAssignments;
@@ -200,6 +208,7 @@ export class PondsService {
           'assignment.pond_id = pond.pond_id AND assignment.farmer_id = :userId',
           { userId: currentUserId })
         .leftJoinAndSelect('pond.user', 'user')
+        .leftJoinAndSelect('pond.farm', 'farm')
         .leftJoinAndSelect('pond.devices', 'devices')
         .leftJoinAndSelect('pond.thresholdConfigs', 'thresholdConfigs');
       if (search) qb.andWhere('pond.pondName ILIKE :search', { search: `%${search}%` });
@@ -212,7 +221,7 @@ export class PondsService {
     if (currentUserRole === Role.MANAGER && this.assignmentRepo) {
       const qb = this.pondRepo
         .createQueryBuilder('pond')
-        .innerJoin('pond.farm', 'farm')
+        .leftJoinAndSelect('pond.farm', 'farm')
         .leftJoinAndSelect('pond.user', 'user')
         .leftJoinAndSelect('pond.devices', 'devices')
         .leftJoinAndSelect('pond.thresholdConfigs', 'thresholdConfigs')
@@ -252,6 +261,7 @@ export class PondsService {
       where,
       relations: {
         user: true,
+        farm: true,
         devices: true,
         thresholdConfigs: true,
         farmerAssignments: { farmer: true },
@@ -279,6 +289,7 @@ export class PondsService {
       where: { pondId },
       relations: {
         user: true,
+        farm: true,
         devices: true,
         thresholdConfigs: true,
         manualLogs: true,
@@ -313,6 +324,7 @@ export class PondsService {
       (currentUserRole === Role.ADMIN ||
         (!this.assignmentRepo && currentUserRole === Role.MANAGER))) {
       pond.userId = updatePondDto.userId;
+      delete (pond as Partial<Pond>).user;
     }
     if (
       updatePondDto.pondName !== undefined &&
@@ -352,7 +364,14 @@ export class PondsService {
           throw new ForbiddenException('Quản lý không được gỡ ao nuôi ra khỏi trang trại!');
         }
         pond.farmId = null;
+        // Clear preloaded ManyToOne relation so TypeORM persists farm_id = NULL instead of keeping the old farm.
+        pond.farm = null;
       } else {
+        if (pond.farmId && pond.farmId !== updatePondDto.farmId) {
+          throw new ConflictException(
+            'Ao nuôi đã thuộc một trang trại khác! Vui lòng gỡ khỏi trại cũ trước khi gán.',
+          );
+        }
         const farm = await this.farmRepo.findOneBy({ farmId: updatePondDto.farmId });
         if (!farm) throw new NotFoundException('Không tìm thấy trại nuôi');
         if (currentUserRole === Role.MANAGER && farm.ownerId !== currentUserId) {
@@ -366,8 +385,10 @@ export class PondsService {
         }
         if (currentUserRole === Role.ADMIN && farmManagerId !== pond.userId) {
           pond.userId = farmManagerId!;
+          delete (pond as Partial<Pond>).user;
         }
         pond.farmId = farm.farmId;
+        pond.farm = farm;
       }
     }
 
