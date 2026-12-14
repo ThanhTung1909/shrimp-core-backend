@@ -47,10 +47,20 @@ export class TelemetryMqttService implements OnModuleInit, OnModuleDestroy {
 
     this.logger.log(`[MQTT] Đang kết nối tới MQTT Broker: ${brokerUrl}`);
 
-    this.client = mqtt.connect(brokerUrl, {
+    const username = this.configService.get<string>('MQTT_USER')?.trim();
+    const password = this.configService.get<string>('MQTT_PASS');
+    const connectOptions: mqtt.IClientOptions = {
       reconnectPeriod: 5000,
       connectTimeout: 30000,
-    });
+    };
+    if (username) {
+      connectOptions.username = username;
+    }
+    if (password) {
+      connectOptions.password = password;
+    }
+
+    this.client = mqtt.connect(brokerUrl, connectOptions);
 
     this.client.on('connect', () => {
       this.logger.log(`[MQTT] Kết nối thành công tới Broker: ${brokerUrl}`);

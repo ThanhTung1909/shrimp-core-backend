@@ -95,6 +95,30 @@ describe('TelemetryMqttService', () => {
     });
   });
 
+  it('passes MQTT_USER and MQTT_PASS to mqtt.connect when configured', () => {
+    mockConfigService.get.mockImplementation((key: string) => {
+      const env: Record<string, string> = {
+        MQTT_BROKER_URL: 'mqtt://mosquitto:1883',
+        MQTT_USER: 'backend_service',
+        MQTT_PASS: 'secret-mqtt-pass',
+      };
+      return env[key];
+    });
+    const service = new TelemetryMqttService(
+      mockConfigService as any,
+      mockTelemetryService as any,
+    );
+
+    service.onModuleInit();
+
+    expect(mockMqttConnect).toHaveBeenCalledWith('mqtt://mosquitto:1883', {
+      reconnectPeriod: 5000,
+      connectTimeout: 30000,
+      username: 'backend_service',
+      password: 'secret-mqtt-pass',
+    });
+  });
+
   it('processes valid data payload via processTelemetryPayloadWithAck and publishes ACK when acknowledged is true', async () => {
     const service = new TelemetryMqttService(
       mockConfigService as any,

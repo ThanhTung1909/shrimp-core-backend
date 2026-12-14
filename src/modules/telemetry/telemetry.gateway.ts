@@ -32,10 +32,16 @@ export interface AlertEventPayload {
   alert: any;
 }
 
+const wsCorsOrigins = (process.env.CORS_ORIGIN ?? '')
+  .split(',')
+  .map((value) => value.trim())
+  .filter(Boolean);
+
 @WebSocketGateway({
-  cors: {
-    origin: '*',
-  },
+  cors:
+    wsCorsOrigins.length > 0 && !wsCorsOrigins.includes('*')
+      ? { origin: wsCorsOrigins, credentials: true }
+      : { origin: '*' },
   namespace: '/telemetry',
 })
 @Injectable()
