@@ -1,8 +1,16 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import {
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleInit,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository, Between, LessThanOrEqual, MoreThanOrEqual } from 'typeorm';
+import { DataSource, EntityManager, Repository, Between, LessThanOrEqual, MoreThanOrEqual } from 'typeorm';
 import { TelemetryData } from './entities/telemetry-data.entity.js';
+import { TelemetryIngestReceipt } from './entities/telemetry-ingest-receipt.entity.js';
 import { Device } from '../devices/entities/device.entity.js';
+import { Pond } from '../ponds/entities/pond.entity.js';
 import { DeviceStatus } from '../../common/enums/device-status.enum.js';
 import { CreateTelemetryDto } from './dto/create-telemetry.dto.js';
 import { QueryTelemetryDto } from './dto/query-telemetry.dto.js';
@@ -12,6 +20,9 @@ import { AlertStatus } from '../../common/enums/alert-status.enum.js';
 import { ThresholdConfig } from '../ponds/entities/threshold-config.entity.js';
 import { AlertsService } from '../alerts/alerts.service.js';
 import { RedisService } from '../../common/redis/redis.service.js';
+import { PondsService } from '../ponds/ponds.service.js';
+import { Role } from '../../common/enums/role.enum.js';
+import { isHttpOnlyMode } from '../../common/runtime/http-only-mode.js';
 
 const THRESHOLD_COOLDOWN_SECONDS = 15 * 60;
 const THRESHOLD_METRICS = [
@@ -20,6 +31,7 @@ const THRESHOLD_METRICS = [
   { property: 'dissolvedOxygen', normalized: 'dissolvedoxygen' },
   { property: 'salinity', normalized: 'salinity' },
   { property: 'turbidity', normalized: 'turbidity' },
+  { property: 'waterLevel', normalized: 'waterlevel' },
 ] as const;
 
 type ThresholdMetricProperty = (typeof THRESHOLD_METRICS)[number]['property'];
@@ -40,10 +52,121 @@ export class TelemetryService implements OnModuleInit {
     private readonly dataSource: DataSource,
     private readonly alertsService: AlertsService,
     private readonly redisService: RedisService,
-  ) { }
+    private readonly pondsService: PondsService,
+  ) {}
+
+  /**
+   * HTTP readers are authorized against the device's pond before any telemetry
+   * query. MQTT ingestion deliberately remains on its device/broker boundary.
+   */
+  async assertDeviceReadAccess(
+    deviceId: string,
+    currentUserId: string,
+    currentUserRole: Role,
+  ): Promise<void> {
+    const device = await this.deviceRepo.findOne({
+      where: { deviceId },
+      select: { deviceId: true, pondId: true },
+    });
+
+    if (!device) {
+      throw new NotFoundException('Không tìm thấy thiết bị');
+    }
+    if (!device.pondId) {
+      throw new ForbiddenException('Thiết bị chưa được gán vào ao nuôi được phép truy cập');
+    }
+
+    await this.pondsService.findPondById(
+      device.pondId,
+      currentUserId,
+      currentUserRole,
+    );
+  }
 
   async onModuleInit() {
+    if (isHttpOnlyMode()) {
+      this.logger.log('[HTTP-only] Bỏ qua TimescaleDB startup initialization.');
+      return;
+    }
     await this.ensureTimescaleDbConfig();
+  }
+
+  private async findDeviceForTelemetry(
+    manager: EntityManager,
+    deviceId: string,
+  ): Promise<Device | null> {
+    // A maintenance transition writes this row. The shared lock orders the
+    // threshold decision with that transition without locking a whole pond.
+    const device = await manager.findOne(Device, {
+      where: { deviceId },
+      select: {
+        deviceId: true,
+        pondId: true,
+        status: true,
+        lastActiveAt: true,
+      },
+      lock: { mode: 'pessimistic_read' },
+    });
+    // PostgreSQL does not permit FOR SHARE on the nullable side of the LEFT
+    // JOIN TypeORM emits for Device.pond. Lock the state-bearing Device row
+    // first, then load its display/routing context without broadening the lock.
+    if (device?.pondId) {
+      device.pond = await manager.findOne(Pond, {
+        where: { pondId: device.pondId },
+        select: { pondId: true, userId: true },
+      });
+    }
+    return device;
+  }
+
+  private async persistTelemetryForCurrentDevice(
+    manager: EntityManager,
+    dto: CreateTelemetryDto,
+    recordedAt: Date,
+  ): Promise<{ record: TelemetryData; device: Device } | null> {
+    const device = await this.findDeviceForTelemetry(manager, dto.deviceId);
+    if (!device) return null;
+
+    const isMaintenance = device.status === DeviceStatus.MAINTENANCE;
+    const record = await manager.save(manager.create(TelemetryData, {
+      deviceId: dto.deviceId,
+      messageId: dto.messageId,
+      temperature: dto.temperature ?? null,
+      ph: dto.ph ?? null,
+      salinity: dto.salinity ?? null,
+      dissolvedOxygen: dto.dissolvedOxygen ?? null,
+      turbidity: dto.turbidity ?? null,
+      waterLevel: dto.waterLevel ?? null,
+      isBuffered: dto.isBuffered ?? false,
+      isMaintenance,
+      recordedAt,
+    }));
+
+    if (!isMaintenance) {
+      await manager.update(Device, dto.deviceId, {
+        status: DeviceStatus.ONLINE,
+        lastActiveAt: new Date(),
+      });
+    }
+
+    return { record, device };
+  }
+
+  private async evaluateThresholdsForCurrentDevice(
+    deviceId: string,
+    dto: CreateTelemetryDto,
+  ): Promise<void> {
+    if (dto.isBuffered) {
+      this.logger.debug?.(
+        `[Alert Engine] Bỏ qua đánh giá ngưỡng cho telemetry không thời gian thực (isBuffered: true, deviceId: ${deviceId}).`,
+      );
+      return;
+    }
+
+    await this.dataSource.transaction(async (manager) => {
+      const device = await this.findDeviceForTelemetry(manager, deviceId);
+      if (device) await this.evaluateThresholds(device, dto);
+    });
   }
 
   /**
@@ -94,7 +217,11 @@ export class TelemetryService implements OnModuleInit {
    * 2. Nếu không tìm thấy: Ghi Security Warning Log và từ chối lưu
    * 3. Nếu hợp lệ: Lưu TimescaleDB, cập nhật thiết bị, publish realtime và đánh giá threshold
    */
-  async processTelemetryPayload(dto: CreateTelemetryDto): Promise<TelemetryData | null> {
+  async processTelemetryPayloadWithAck(dto: CreateTelemetryDto): Promise<{
+    record: TelemetryData | null;
+    acknowledged: boolean;
+    duplicate: boolean;
+  }> {
     const device = await this.deviceRepo.findOne({
       where: { deviceId: dto.deviceId },
       relations: { pond: true },
@@ -114,30 +241,53 @@ export class TelemetryService implements OnModuleInit {
       this.logger.warn(
         `[Security Warning] Nhận gói tin từ thiết bị chưa đăng ký trên hệ thống (deviceId: ${dto.deviceId}). Từ chối xử lý dữ liệu.`,
       );
-      return null;
+      return { record: null, acknowledged: false, duplicate: false };
     }
 
     const recordedAt = dto.recordedAt ? new Date(dto.recordedAt) : new Date();
 
-    const telemetryRecord = this.telemetryRepo.create({
-      deviceId: dto.deviceId,
-      temperature: dto.temperature ?? null,
-      ph: dto.ph ?? null,
-      salinity: dto.salinity ?? null,
-      dissolvedOxygen: dto.dissolvedOxygen ?? null,
-      turbidity: dto.turbidity ?? null,
-      waterLevel: dto.waterLevel ?? null,
-      isBuffered: dto.isBuffered ?? false,
-      recordedAt,
+    const savedResult = await this.dataSource.transaction(async (manager) => {
+      const receiptResult = await manager
+        .createQueryBuilder()
+        .insert()
+        .into(TelemetryIngestReceipt)
+        .values({ deviceId: dto.deviceId, messageId: dto.messageId, telemetryId: null })
+        .orIgnore()
+        // PostgreSQL returns one row only when INSERT actually won the unique
+        // constraint. TypeORM's `identifiers` is populated even after
+        // `ON CONFLICT DO NOTHING`, so it cannot distinguish a retry.
+        .returning('id')
+        .execute();
+
+      if (!receiptResult.raw?.length) {
+        return { record: null, duplicate: true };
+      }
+
+      const persisted = await this.persistTelemetryForCurrentDevice(
+        manager,
+        dto,
+        recordedAt,
+      );
+      if (!persisted) {
+        throw new Error(`Device disappeared before telemetry persistence: ${dto.deviceId}`);
+      }
+      await manager.update(TelemetryIngestReceipt, {
+        deviceId: dto.deviceId,
+        messageId: dto.messageId,
+      }, { telemetryId: persisted.record.id });
+
+      return { ...persisted, duplicate: false };
     });
 
-    const savedRecord = await this.telemetryRepo.save(telemetryRecord);
+    if (savedResult.duplicate || !savedResult.record || !('device' in savedResult)) {
+      this.logger.debug?.(
+        `[Telemetry] Duplicate acknowledged device=${dto.deviceId} messageId=${dto.messageId}`,
+      );
+      return { record: null, acknowledged: true, duplicate: true };
+    }
 
-    // Cập nhật trạng thái hoạt động thụ động cho thiết bị (Implicit Update)
-    await this.deviceRepo.update(dto.deviceId, {
-      status: DeviceStatus.ONLINE,
-      lastActiveAt: new Date(),
-    });
+    const savedRecord = savedResult.record;
+    const savedDevice = savedResult.device;
 
     this.logger.log(
       `[Telemetry] Đã lưu dữ liệu cảm biến cho thiết bị ${dto.deviceId} vào TimescaleDB.`,
@@ -147,8 +297,8 @@ export class TelemetryService implements OnModuleInit {
       await this.redisService.publish(
         'telemetry:new',
         JSON.stringify({
-          pondId: device.pondId,
-          userId: device.pond?.userId || null,
+          pondId: savedDevice.pondId,
+          userId: savedDevice.pond?.userId || null,
           data: savedRecord,
         }),
       );
@@ -156,8 +306,47 @@ export class TelemetryService implements OnModuleInit {
       this.logger.error(`[Redis Publish Error] Lỗi publish telemetry:new: ${err.message}`);
     }
 
-    await this.evaluateThresholds(device, dto);
+    await this.evaluateThresholdsForCurrentDevice(dto.deviceId, dto);
 
+    return { record: savedRecord, acknowledged: true, duplicate: false };
+  }
+
+  /** Legacy ingestion API retained for existing REST/unit-test callers. MQTT
+   * uses processTelemetryPayloadWithAck() so its receipt and telemetry rows
+   * are committed atomically before an application ACK is emitted. */
+  async processTelemetryPayload(dto: CreateTelemetryDto): Promise<TelemetryData | null> {
+    const device = await this.deviceRepo.findOne({
+      where: { deviceId: dto.deviceId },
+      relations: { pond: true },
+      select: {
+        deviceId: true, pondId: true, status: true, lastActiveAt: true,
+        pond: { pondId: true, userId: true },
+      },
+    });
+    if (!device) {
+      this.logger.warn(`[Security Warning] Nhận gói tin từ thiết bị chưa đăng ký trên hệ thống (deviceId: ${dto.deviceId}). Từ chối xử lý dữ liệu.`);
+      return null;
+    }
+    const savedResult = await this.dataSource.transaction((manager) =>
+      this.persistTelemetryForCurrentDevice(
+        manager,
+        dto,
+        dto.recordedAt ? new Date(dto.recordedAt) : new Date(),
+      ),
+    );
+    if (!savedResult) {
+      this.logger.warn(`[Security Warning] Thiết bị ${dto.deviceId} biến mất trước khi lưu telemetry.`);
+      return null;
+    }
+    const savedRecord = savedResult.record;
+    try {
+      await this.redisService.publish('telemetry:new', JSON.stringify({
+        pondId: savedResult.device.pondId, userId: savedResult.device.pond?.userId || null, data: savedRecord,
+      }));
+    } catch (err: any) {
+      this.logger.error(`[Redis Publish Error] Lỗi publish telemetry:new: ${err.message}`);
+    }
+    await this.evaluateThresholdsForCurrentDevice(dto.deviceId, dto);
     return savedRecord;
   }
 
@@ -214,7 +403,7 @@ export class TelemetryService implements OnModuleInit {
     if (
       (normalizedMetric === 'dissolvedoxygen' && value < 3.0) ||
       (normalizedMetric === 'ph' && (value < 6.8 || value > 9.2)) ||
-      deviationPercent >= 0.25
+      deviationPercent >= (0.25 - Number.EPSILON)
     ) {
       return AlertLevel.CRITICAL;
     }
@@ -233,9 +422,9 @@ export class TelemetryService implements OnModuleInit {
 
     if (!device || !device.pondId) return;
 
-    if (dto.isBuffered) {
+    if (dto.isBuffered || device.status === DeviceStatus.MAINTENANCE) {
       this.logger.debug?.(
-        `[Alert Engine] Bỏ qua đánh giá ngưỡng cho telemetry được đệm (isBuffered: true, deviceId: ${device.deviceId}).`,
+        `[Alert Engine] Bỏ qua đánh giá ngưỡng cho telemetry không thời gian thực (isBuffered: ${dto.isBuffered === true}, status: ${device.status}, deviceId: ${device.deviceId}).`,
       );
       return;
     }
@@ -313,47 +502,23 @@ export class TelemetryService implements OnModuleInit {
       direction,
     );
 
-    let cooldownSet = false;
-    let isEscalated = false;
+    // Default is safe for a Redis failure before any reservation is made.
+    let reservation: 'created' | 'escalated' | 'suppressed' = 'suppressed';
 
     try {
-      cooldownSet = await this.redisService.setIfAbsent(
+      reservation = await this.redisService.reserveAlertCooldown(
         cooldownKey,
-        '1',
+        alertLevel,
         THRESHOLD_COOLDOWN_SECONDS,
       );
-
-      // Nếu cooldown đã tồn tại (setIfAbsent trả về false), kiểm tra xem có Delta Escalation lên CRITICAL không
-      if (!cooldownSet) {
-        if (typeof this.redisService.get === 'function') {
-          try {
-            const existingLevel = await this.redisService.get(`${cooldownKey}:level`);
-            if (alertLevel === AlertLevel.CRITICAL && existingLevel !== AlertLevel.CRITICAL) {
-              isEscalated = true;
-              this.logger.warn(
-                `[Alert Engine Escalation] Phá vỡ cooldown cho ao ${config.pondId || device.pondId}, thiết bị ${device.deviceId}, chỉ số ${config.metricName}: Thang đo nâng lên CRITICAL (giá trị: ${triggeredValue}).`,
-              );
-              if (typeof this.redisService.set === 'function') {
-                await this.redisService.set(`${cooldownKey}:level`, AlertLevel.CRITICAL, THRESHOLD_COOLDOWN_SECONDS);
-              }
-            }
-          } catch {
-            // Safe ignore
-          }
-        }
-
-        if (!isEscalated) return;
-      } else {
-        if (typeof this.redisService.set === 'function') {
-          try {
-            await this.redisService.set(`${cooldownKey}:level`, alertLevel, THRESHOLD_COOLDOWN_SECONDS);
-          } catch {
-            // Safe ignore
-          }
-        }
+      if (reservation === 'suppressed') return;
+      if (reservation === 'escalated') {
+        this.logger.warn(
+          `[Alert Engine Escalation] Atomic escalation to CRITICAL for pond ${config.pondId || device.pondId}, device ${device.deviceId}, metric ${config.metricName} (value: ${triggeredValue}).`,
+        );
       }
 
-      const alert = await this.alertsService.createThresholdAlert({
+      await this.alertsService.createThresholdAlert({
         pondId: config.pondId,
         deviceId: device.deviceId,
         metricName: config.metricName,
@@ -364,25 +529,10 @@ export class TelemetryService implements OnModuleInit {
         alertLevel,
       });
 
-      try {
-        await this.redisService.publish(
-          'alert:triggered',
-          JSON.stringify({
-            pondId: config.pondId,
-            userId: device.pond?.userId || null,
-            alert,
-          }),
-        );
-      } catch (error) {
-        this.logger.error(
-          '[Redis Publish Error] Lỗi publish alert:triggered cho threshold alert.',
-          error instanceof Error ? error.stack : String(error),
-        );
-      }
     } catch (error) {
-      if (cooldownSet && !isEscalated) {
+      if (reservation === 'created') {
         try {
-          await this.redisService.del(cooldownKey);
+          await this.redisService.del(cooldownKey, `${cooldownKey}:level`);
         } catch (cleanupError) {
           this.logger.error(
             `[Alert Engine] Không thể xóa cooldown lỗi cho ${cooldownKey}.`,
@@ -407,7 +557,7 @@ export class TelemetryService implements OnModuleInit {
    */
   async getLatestByDeviceId(deviceId: string): Promise<TelemetryData | null> {
     return await this.telemetryRepo.findOne({
-      where: { deviceId },
+      where: { deviceId, isMaintenance: false },
       order: { recordedAt: 'DESC' },
     });
   }
@@ -480,7 +630,7 @@ export class TelemetryService implements OnModuleInit {
       });
 
       if (!activeAlert) {
-        const newAlert = this.alertRepo.create({
+        await this.alertsService.createAlert({
           pondId: device.pondId,
           deviceId: device.deviceId,
           metricName: 'device_status',
@@ -489,20 +639,6 @@ export class TelemetryService implements OnModuleInit {
           status: AlertStatus.ACTIVE,
           message: `Thiết bị ${device.deviceName || device.deviceId} mất kết nối mạng đột ngột hoặc quá hạn phản hồi`,
         });
-        const savedAlert = await this.alertRepo.save(newAlert);
-
-        try {
-          await this.redisService.publish(
-            'alert:triggered',
-            JSON.stringify({
-              pondId: device.pondId,
-              userId: device.pond?.userId || null,
-              alert: savedAlert,
-            }),
-          );
-        } catch (err: any) {
-          this.logger.error(`[Redis Publish Error] Lỗi publish alert:triggered: ${err.message}`);
-        }
       }
     }
 

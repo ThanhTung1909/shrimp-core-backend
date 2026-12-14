@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { TelemetryService } from './telemetry.service.js';
 import { DeviceStatus } from '../../common/enums/device-status.enum.js';
+import { Device } from '../devices/entities/device.entity.js';
+import { Pond } from '../ponds/entities/pond.entity.js';
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { Role } from '../../common/enums/role.enum.js';
 import { CreateTelemetryDto } from './dto/create-telemetry.dto.js';
 
 describe('TelemetryService', () => {
@@ -12,6 +16,7 @@ describe('TelemetryService', () => {
   let mockDataSource: any;
   let mockAlertsService: any;
   let mockRedisService: any;
+  let mockPondsService: any;
 
   beforeEach(() => {
     mockTelemetryRepo = {
@@ -34,17 +39,39 @@ describe('TelemetryService', () => {
       save: vi.fn((data) => Promise.resolve({ id: '1', ...data })),
     };
 
+    const transactionManager = {
+      // Return the device that the outer repository lookup just observed
+      // without consuming another mockResolvedValueOnce() fixture.
+      findOne: vi.fn(async (entity) => {
+        const latestLookup = mockDeviceRepo.findOne.mock.results.at(-1)?.value;
+        const device = latestLookup ? await latestLookup : null;
+        return entity === Pond ? device?.pond ?? null : device;
+      }),
+      create: vi.fn((_entity, data) => mockTelemetryRepo.create(data)),
+      save: vi.fn((data) => mockTelemetryRepo.save(data)),
+      update: vi.fn((_entity, criteria, patch) => mockDeviceRepo.update(criteria, patch)),
+    };
     mockDataSource = {
       query: vi.fn().mockResolvedValue([{ count: '1' }]),
+      transaction: vi.fn(async (callback) => callback(transactionManager)),
     };
 
     mockThresholdConfigRepo = { find: vi.fn().mockResolvedValue([]) };
-    mockAlertsService = { createThresholdAlert: vi.fn().mockResolvedValue({ alertId: 'alert-1' }) };
+    mockAlertsService = {
+      createThresholdAlert: vi.fn().mockResolvedValue({ alertId: 'alert-1' }),
+      createAlert: vi.fn().mockResolvedValue({ alertId: 'offline-alert' }),
+    };
     mockRedisService = {
       setIfAbsent: vi.fn().mockResolvedValue(true),
       del: vi.fn().mockResolvedValue(1),
       publish: vi.fn().mockResolvedValue(1),
     };
+    // Preserve the existing test controls while modelling the production
+    // atomic reservation primitive.
+    mockRedisService.reserveAlertCooldown = vi.fn(async (key, _level, ttl) =>
+      (await mockRedisService.setIfAbsent(key, '1', ttl)) ? 'created' : 'suppressed',
+    );
+    mockPondsService = { findPondById: vi.fn().mockResolvedValue({ pondId: 'pond-1' }) };
 
     service = new TelemetryService(
       mockTelemetryRepo,
@@ -54,7 +81,134 @@ describe('TelemetryService', () => {
       mockDataSource,
       mockAlertsService,
       mockRedisService,
+      mockPondsService,
     );
+  });
+
+  describe('assertDeviceReadAccess', () => {
+    it('delegates human access to the existing pond scope policy before telemetry reads', async () => {
+      mockDeviceRepo.findOne.mockResolvedValue({ deviceId: 'device-1', pondId: 'pond-1' });
+
+      await service.assertDeviceReadAccess('device-1', 'farmer-1', Role.FARMER);
+
+      expect(mockPondsService.findPondById).toHaveBeenCalledWith('pond-1', 'farmer-1', Role.FARMER);
+    });
+
+    it('fails closed for an unknown or unassigned device', async () => {
+      mockDeviceRepo.findOne.mockResolvedValueOnce(null);
+      await expect(service.assertDeviceReadAccess('missing', 'farmer-1', Role.FARMER)).rejects.toBeInstanceOf(NotFoundException);
+
+      mockDeviceRepo.findOne.mockResolvedValueOnce({ deviceId: 'unassigned', pondId: null });
+      await expect(service.assertDeviceReadAccess('unassigned', 'farmer-1', Role.FARMER)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(mockPondsService.findPondById).not.toHaveBeenCalled();
+    });
+
+    it('does not weaken a cross-pond denial from PondsService', async () => {
+      mockDeviceRepo.findOne.mockResolvedValue({ deviceId: 'foreign-device', pondId: 'pond-b' });
+      mockPondsService.findPondById.mockRejectedValueOnce(new ForbiddenException());
+
+      await expect(service.assertDeviceReadAccess('foreign-device', 'farmer-a', Role.FARMER)).rejects.toBeInstanceOf(ForbiddenException);
+    });
+  });
+
+  describe('processTelemetryPayloadWithAck', () => {
+    const device = {
+      deviceId: '11111111-1111-1111-1111-111111111111',
+      pondId: 'pond-1',
+      status: DeviceStatus.ONLINE,
+      pond: { pondId: 'pond-1', userId: 'user-1' },
+    };
+    const dto: CreateTelemetryDto = {
+      deviceId: device.deviceId,
+      messageId: 'edge-buffering-idempotency-001',
+      dissolvedOxygen: 5.2,
+      isBuffered: true,
+      recordedAt: '2026-11-13T00:00:00.000Z',
+    };
+
+    function mockReceiptTransaction(receiptRows: unknown[]) {
+      const queryBuilder: any = {
+        insert: vi.fn(),
+        into: vi.fn(),
+        values: vi.fn(),
+        orIgnore: vi.fn(),
+        returning: vi.fn(),
+        execute: vi.fn().mockResolvedValue({ raw: receiptRows }),
+      };
+      queryBuilder.insert.mockReturnValue(queryBuilder);
+      queryBuilder.into.mockReturnValue(queryBuilder);
+      queryBuilder.values.mockReturnValue(queryBuilder);
+      queryBuilder.orIgnore.mockReturnValue(queryBuilder);
+      queryBuilder.returning.mockReturnValue(queryBuilder);
+
+      const manager = {
+        createQueryBuilder: vi.fn().mockReturnValue(queryBuilder),
+        findOne: vi.fn((entity) => Promise.resolve(entity === Pond ? device.pond : device)),
+        create: vi.fn((_entity, data) => data),
+        save: vi.fn().mockResolvedValue({ id: 'telemetry-1', ...dto }),
+        update: vi.fn().mockResolvedValue({ affected: 1 }),
+      };
+      mockDataSource.transaction = vi.fn(async (callback) => callback(manager));
+      return { manager, queryBuilder };
+    }
+
+    it('acknowledges a newly reserved message only after storing its telemetry', async () => {
+      mockDeviceRepo.findOne.mockResolvedValue(device);
+      const { manager, queryBuilder } = mockReceiptTransaction([{ id: 'receipt-1' }]);
+
+      const result = await service.processTelemetryPayloadWithAck(dto);
+
+      expect(result).toEqual(expect.objectContaining({ acknowledged: true, duplicate: false }));
+      expect(queryBuilder.returning).toHaveBeenCalledWith('id');
+      expect(manager.save).toHaveBeenCalledTimes(1);
+      expect(mockRedisService.publish).toHaveBeenCalledWith(
+        'telemetry:new',
+        expect.any(String),
+      );
+    });
+
+    it('returns duplicate without storing or evaluating a retried message', async () => {
+      mockDeviceRepo.findOne.mockResolvedValue(device);
+      const { manager } = mockReceiptTransaction([]);
+
+      const result = await service.processTelemetryPayloadWithAck(dto);
+
+      expect(result).toEqual({ record: null, acknowledged: true, duplicate: true });
+      expect(manager.save).not.toHaveBeenCalled();
+      expect(mockRedisService.publish).not.toHaveBeenCalled();
+      expect(mockThresholdConfigRepo.find).not.toHaveBeenCalled();
+      expect(mockAlertsService.createThresholdAlert).not.toHaveBeenCalled();
+    });
+
+    it('acknowledges MAINTENANCE telemetry without reviving the device or creating alerts', async () => {
+      const maintenanceDevice = { ...device, status: DeviceStatus.MAINTENANCE };
+      const realtimeDto = {
+        ...dto,
+        messageId: 'maintenance-ack-001',
+        isBuffered: false,
+        dissolvedOxygen: 2.0,
+      };
+      mockDeviceRepo.findOne.mockResolvedValue(maintenanceDevice);
+      const { manager } = mockReceiptTransaction([{ id: 'receipt-maintenance' }]);
+      manager.findOne.mockResolvedValue(maintenanceDevice);
+      mockThresholdConfigRepo.find.mockResolvedValue([
+        { pondId: 'pond-1', metricName: 'DO', minValue: 4, maxValue: 8, isActive: true },
+      ]);
+
+      const result = await service.processTelemetryPayloadWithAck(realtimeDto);
+
+      expect(result).toEqual(expect.objectContaining({ acknowledged: true, duplicate: false }));
+      expect(manager.create).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ isMaintenance: true }),
+      );
+      expect(manager.update).not.toHaveBeenCalledWith(
+        Device,
+        maintenanceDevice.deviceId,
+        expect.anything(),
+      );
+      expect(mockAlertsService.createThresholdAlert).not.toHaveBeenCalled();
+    });
   });
 
   describe('processTelemetryPayload', () => {
@@ -139,6 +293,74 @@ describe('TelemetryService', () => {
       expect(mockAlertsService.createThresholdAlert).not.toHaveBeenCalled();
     });
 
+    it('persists MAINTENANCE telemetry without reviving the device or evaluating rules', async () => {
+      const device = {
+        deviceId: 'maintenance-device',
+        pondId: 'pond-1',
+        status: DeviceStatus.MAINTENANCE,
+      };
+      mockDeviceRepo.findOne.mockResolvedValue(device);
+
+      const result = await service.processTelemetryPayload({
+        deviceId: device.deviceId,
+        dissolvedOxygen: 2.0,
+      });
+
+      expect(result).not.toBeNull();
+      expect(mockTelemetryRepo.save).toHaveBeenCalled();
+      expect(mockDeviceRepo.update).not.toHaveBeenCalled();
+      expect(mockThresholdConfigRepo.find).not.toHaveBeenCalled();
+      expect(mockAlertsService.createThresholdAlert).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['pH calibration', { ph: 4.0 }, 'ph', 6.8, 9.2],
+      ['low dissolved oxygen calibration', { dissolvedOxygen: 2.0 }, 'dissolvedoxygen', 4, 8],
+      ['high temperature calibration', { temperature: 38 }, 'temperature', 20, 30],
+    ])(
+      'BR-03 retains %s as maintenance telemetry and never creates a threshold alert',
+      async (_description, metrics, metricName, minValue, maxValue) => {
+        const initiallyOnline = {
+          deviceId: 'maintenance-race-device',
+          pondId: 'pond-1',
+          status: DeviceStatus.ONLINE,
+          pond: { pondId: 'pond-1', userId: 'user-1' },
+        };
+        const maintenanceAtWrite = {
+          ...initiallyOnline,
+          status: DeviceStatus.MAINTENANCE,
+        };
+        mockDeviceRepo.findOne.mockResolvedValue(initiallyOnline);
+        mockThresholdConfigRepo.find.mockResolvedValue([
+          { pondId: 'pond-1', metricName, minValue, maxValue, isActive: true },
+        ]);
+        const manager = {
+          findOne: vi.fn().mockResolvedValue(maintenanceAtWrite),
+          create: vi.fn((_entity, data) => data),
+          save: vi.fn(async (data) => ({ id: 'maintenance-record', ...data })),
+          update: vi.fn().mockResolvedValue({ affected: 0 }),
+        };
+        mockDataSource.transaction = vi.fn(async (callback) => callback(manager));
+
+        await service.processTelemetryPayload({
+          deviceId: initiallyOnline.deviceId,
+          messageId: `maintenance-${metricName}`,
+          ...metrics,
+        });
+
+        expect(manager.findOne).toHaveBeenCalledWith(
+          Device,
+          expect.objectContaining({ lock: { mode: 'pessimistic_read' } }),
+        );
+        expect(manager.create).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ isMaintenance: true }),
+        );
+        expect(manager.update).not.toHaveBeenCalled();
+        expect(mockAlertsService.createThresholdAlert).not.toHaveBeenCalled();
+      },
+    );
+
     it.each([
       ['in-range', 25, 20, 30],
       ['exactly min', 20, 20, 30],
@@ -166,9 +388,9 @@ describe('TelemetryService', () => {
 
       await service.processTelemetryPayload({ deviceId: 'device-1', temperature: value });
 
-      expect(mockRedisService.setIfAbsent).toHaveBeenCalledWith(
+      expect(mockRedisService.reserveAlertCooldown).toHaveBeenCalledWith(
         `alert:cooldown:pond-1:device-1:temperature:${direction}`,
-        '1',
+        'WARNING',
         900,
       );
       expect(mockAlertsService.createThresholdAlert).toHaveBeenCalledWith(expect.objectContaining({
@@ -176,7 +398,7 @@ describe('TelemetryService', () => {
       }));
     });
 
-    it('publishes one realtime event for each newly persisted HIGH or LOW threshold alert', async () => {
+    it('delegates each newly persisted HIGH or LOW threshold alert to the canonical alert publisher', async () => {
       const device = {
         deviceId: 'device-1',
         pondId: 'pond-1',
@@ -193,16 +415,13 @@ describe('TelemetryService', () => {
       await service.processTelemetryPayload({ deviceId: 'device-1', temperature: 19 });
       await service.processTelemetryPayload({ deviceId: 'device-1', temperature: 31 });
 
-      const alertPublishes = mockRedisService.publish.mock.calls
-        .filter(([channel]: [string]) => channel === 'alert:triggered')
-        .map(([, payload]: [string, string]) => JSON.parse(payload));
-      expect(alertPublishes).toEqual([
-        { pondId: 'pond-1', userId: 'owner-1', alert: { alertId: 'low-alert' } },
-        { pondId: 'pond-1', userId: 'owner-1', alert: { alertId: 'high-alert' } },
-      ]);
+      expect(mockAlertsService.createThresholdAlert).toHaveBeenCalledTimes(2);
+      expect(mockRedisService.publish.mock.calls.filter(
+        ([channel]: [string]) => channel === 'alert:triggered',
+      )).toHaveLength(0);
     });
 
-    it('does not publish a threshold alert when cooldown suppresses a repeated breach', async () => {
+    it('does not delegate a threshold alert when cooldown suppresses a repeated breach', async () => {
       mockDeviceRepo.findOne.mockResolvedValue({
         deviceId: 'device-1',
         pondId: 'pond-1',
@@ -216,12 +435,10 @@ describe('TelemetryService', () => {
       await service.processTelemetryPayload({ deviceId: 'device-1', temperature: 31 });
       await service.processTelemetryPayload({ deviceId: 'device-1', temperature: 31 });
 
-      expect(mockRedisService.publish.mock.calls.filter(
-        ([channel]: [string]) => channel === 'alert:triggered',
-      )).toHaveLength(1);
+      expect(mockAlertsService.createThresholdAlert).toHaveBeenCalledTimes(1);
     });
 
-    it('keeps persisted telemetry and threshold alert valid when threshold publish fails', async () => {
+    it('keeps persisted telemetry valid when canonical alert publishing is handled downstream', async () => {
       mockDeviceRepo.findOne.mockResolvedValue({
         deviceId: 'device-1',
         pondId: 'pond-1',
@@ -230,10 +447,6 @@ describe('TelemetryService', () => {
       mockThresholdConfigRepo.find.mockResolvedValue([
         { pondId: 'pond-1', metricName: 'temperature', minValue: 20, maxValue: 30, isActive: true },
       ]);
-      mockRedisService.publish
-        .mockResolvedValueOnce(1)
-        .mockRejectedValueOnce(new Error('Redis publish unavailable'));
-
       const result = await service.processTelemetryPayload({ deviceId: 'device-1', temperature: 31 });
 
       expect(result).not.toBeNull();
@@ -253,7 +466,7 @@ describe('TelemetryService', () => {
       expect(mockAlertsService.createThresholdAlert).not.toHaveBeenCalled();
     });
 
-    it('ignores inactive and unsupported waterLevel threshold configurations', async () => {
+    it('ignores inactive temperature config and creates waterLevel CRITICAL alert', async () => {
       mockDeviceRepo.findOne.mockResolvedValue({ deviceId: 'device-1', pondId: 'pond-1' });
       mockThresholdConfigRepo.find.mockResolvedValue([
         { pondId: 'pond-1', metricName: 'temperature', minValue: 20, maxValue: 30, isActive: false },
@@ -262,7 +475,17 @@ describe('TelemetryService', () => {
 
       await service.processTelemetryPayload({ deviceId: 'device-1', temperature: 35, waterLevel: 3 });
 
-      expect(mockAlertsService.createThresholdAlert).not.toHaveBeenCalled();
+      expect(mockAlertsService.createThresholdAlert).toHaveBeenCalledTimes(1);
+      expect(mockAlertsService.createThresholdAlert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          metricName: 'waterLevel',
+          triggeredValue: 3,
+          minValue: 1,
+          maxValue: 2,
+          direction: 'HIGH',
+          alertLevel: 'CRITICAL',
+        }),
+      );
     });
 
     it('supports existing pH, DO and temp stored metric names', async () => {
@@ -335,7 +558,10 @@ describe('TelemetryService', () => {
       const result = await service.processTelemetryPayload({ deviceId: 'device-1', temperature: 19 });
 
       expect(result).not.toBeNull();
-      expect(mockRedisService.del).toHaveBeenCalledWith('alert:cooldown:pond-1:device-1:temperature:LOW');
+      expect(mockRedisService.del).toHaveBeenCalledWith(
+        'alert:cooldown:pond-1:device-1:temperature:LOW',
+        'alert:cooldown:pond-1:device-1:temperature:LOW:level',
+      );
     });
   });
 
@@ -363,9 +589,9 @@ describe('TelemetryService', () => {
 
     it('Scenario 01: Temperature BELOW_MIN triggers WARNING LOW alert', async () => {
       await service.processTelemetryPayload({ deviceId, temperature: 18 });
-      expect(mockRedisService.setIfAbsent).toHaveBeenCalledWith(
+      expect(mockRedisService.reserveAlertCooldown).toHaveBeenCalledWith(
         `alert:cooldown:${pondId}:${deviceId}:temperature:LOW`,
-        '1',
+        'WARNING',
         900,
       );
       expect(mockAlertsService.createThresholdAlert).toHaveBeenCalledWith(
@@ -381,9 +607,9 @@ describe('TelemetryService', () => {
 
     it('Scenario 02: Temperature ABOVE_MAX triggers WARNING HIGH alert', async () => {
       await service.processTelemetryPayload({ deviceId, temperature: 32 });
-      expect(mockRedisService.setIfAbsent).toHaveBeenCalledWith(
+      expect(mockRedisService.reserveAlertCooldown).toHaveBeenCalledWith(
         `alert:cooldown:${pondId}:${deviceId}:temperature:HIGH`,
-        '1',
+        'WARNING',
         900,
       );
       expect(mockAlertsService.createThresholdAlert).toHaveBeenCalledWith(
@@ -405,9 +631,9 @@ describe('TelemetryService', () => {
 
     it('Scenario 04: PH BELOW_MIN triggers WARNING LOW alert', async () => {
       await service.processTelemetryPayload({ deviceId, ph: 6.5 });
-      expect(mockRedisService.setIfAbsent).toHaveBeenCalledWith(
+      expect(mockRedisService.reserveAlertCooldown).toHaveBeenCalledWith(
         `alert:cooldown:${pondId}:${deviceId}:ph:LOW`,
-        '1',
+        'CRITICAL',
         900,
       );
       expect(mockAlertsService.createThresholdAlert).toHaveBeenCalledWith(
@@ -441,9 +667,9 @@ describe('TelemetryService', () => {
 
     it('Scenario 06: Dissolved Oxygen BELOW_MIN triggers WARNING LOW alert', async () => {
       await service.processTelemetryPayload({ deviceId, dissolvedOxygen: 3.5 });
-      expect(mockRedisService.setIfAbsent).toHaveBeenCalledWith(
+      expect(mockRedisService.reserveAlertCooldown).toHaveBeenCalledWith(
         `alert:cooldown:${pondId}:${deviceId}:dissolvedoxygen:LOW`,
-        '1',
+        'WARNING',
         900,
       );
       expect(mockAlertsService.createThresholdAlert).toHaveBeenCalledWith(
@@ -715,6 +941,7 @@ describe('TelemetryService', () => {
       expect(result).not.toBeNull();
       expect(mockRedisService.del).toHaveBeenCalledWith(
         `alert:cooldown:${pondId}:${deviceId}:temperature:LOW`,
+        `alert:cooldown:${pondId}:${deviceId}:temperature:LOW:level`,
       );
     });
 
@@ -741,6 +968,63 @@ describe('TelemetryService', () => {
       );
       expect(mockAlertsService.createThresholdAlert).not.toHaveBeenCalled();
       expect(mockRedisService.setIfAbsent).not.toHaveBeenCalled();
+    });
+
+    it('classifies DO 4.5 as normal, 4.49 as WARNING, and 3.375 as CRITICAL for an early-warning threshold', async () => {
+      mockThresholdConfigRepo.find.mockResolvedValue([
+        { pondId, metricName: 'DO', minValue: 4.5, maxValue: 8.0, isActive: true },
+      ]);
+      mockRedisService.reserveAlertCooldown
+        .mockResolvedValueOnce('created')
+        .mockResolvedValueOnce('created');
+
+      await service.processTelemetryPayload({ deviceId, dissolvedOxygen: 4.5 });
+      await service.processTelemetryPayload({ deviceId, dissolvedOxygen: 4.49 });
+      await service.processTelemetryPayload({ deviceId, dissolvedOxygen: 3.375 });
+
+      expect(mockAlertsService.createThresholdAlert).toHaveBeenCalledTimes(2);
+      expect(mockAlertsService.createThresholdAlert).toHaveBeenNthCalledWith(1, expect.objectContaining({
+        triggeredValue: 4.49, alertLevel: 'WARNING',
+      }));
+      expect(mockAlertsService.createThresholdAlert).toHaveBeenNthCalledWith(2, expect.objectContaining({
+        triggeredValue: 3.375, alertLevel: 'CRITICAL',
+      }));
+    });
+
+    it('keeps the 900-second cooldown after DO returns NORMAL, so a renewed WARNING is suppressed', async () => {
+      mockThresholdConfigRepo.find.mockResolvedValue([
+        { pondId, metricName: 'DO', minValue: 4.5, maxValue: 8.0, isActive: true },
+      ]);
+      mockRedisService.reserveAlertCooldown
+        .mockResolvedValueOnce('created')
+        .mockResolvedValueOnce('suppressed');
+
+      await service.processTelemetryPayload({ deviceId, dissolvedOxygen: 4.2 });
+      await service.processTelemetryPayload({ deviceId, dissolvedOxygen: 5.0 });
+      await service.processTelemetryPayload({ deviceId, dissolvedOxygen: 4.2 });
+
+      expect(mockAlertsService.createThresholdAlert).toHaveBeenCalledTimes(1);
+    });
+
+    it('allows exactly one concurrent CRITICAL escalation after a WARNING', async () => {
+      mockThresholdConfigRepo.find.mockResolvedValue([
+        { pondId, metricName: 'DO', minValue: 4.5, maxValue: 8.0, isActive: true },
+      ]);
+      mockRedisService.reserveAlertCooldown
+        .mockResolvedValueOnce('created')
+        .mockResolvedValueOnce('escalated')
+        .mockResolvedValueOnce('suppressed');
+
+      await service.processTelemetryPayload({ deviceId, dissolvedOxygen: 4.2 });
+      await Promise.all([
+        service.processTelemetryPayload({ deviceId, dissolvedOxygen: 3.0 }),
+        service.processTelemetryPayload({ deviceId, dissolvedOxygen: 3.0 }),
+      ]);
+
+      expect(mockAlertsService.createThresholdAlert).toHaveBeenCalledTimes(2);
+      expect(mockAlertsService.createThresholdAlert).toHaveBeenLastCalledWith(expect.objectContaining({
+        alertLevel: 'CRITICAL', triggeredValue: 3.0,
+      }));
     });
 
     it('Scenario 29: Telemetry persistence remains fully functional regardless of alert outcome', async () => {
@@ -784,7 +1068,7 @@ describe('TelemetryService', () => {
 
       expect(result).toEqual(mockRecord);
       expect(mockTelemetryRepo.findOne).toHaveBeenCalledWith({
-        where: { deviceId: mockRecord.deviceId },
+        where: { deviceId: mockRecord.deviceId, isMaintenance: false },
         order: { recordedAt: 'DESC' },
       });
     });
@@ -802,15 +1086,14 @@ describe('TelemetryService', () => {
       expect(mockDevice.status).toBe(DeviceStatus.OFFLINE);
       expect(mockDeviceRepo.save).toHaveBeenCalledWith(mockDevice);
       expect(mockAlertRepo.findOne).toHaveBeenCalled();
-      expect(mockAlertRepo.create).toHaveBeenCalledWith(expect.objectContaining({
+      expect(mockAlertsService.createAlert).toHaveBeenCalledWith(expect.objectContaining({
         pondId: 'test-pond-id',
         deviceId: 'test-device-id',
         metricName: 'device_status',
       }));
-      expect(mockAlertRepo.save).toHaveBeenCalled();
     });
 
-    it('publishes an offline-device alert after the new alert is persisted', async () => {
+    it('creates an offline-device alert through the canonical alert publisher', async () => {
       const device = {
         deviceId: 'offline-device',
         pondId: 'pond-1',
@@ -819,17 +1102,11 @@ describe('TelemetryService', () => {
       };
       mockDeviceRepo.findOne.mockResolvedValue(device);
       mockAlertRepo.findOne.mockResolvedValue(null);
-      mockAlertRepo.save.mockResolvedValue({ alertId: 'offline-alert' });
 
       await service.updateDeviceStatus(device.deviceId, DeviceStatus.OFFLINE);
 
-      expect(mockRedisService.publish).toHaveBeenCalledWith(
-        'alert:triggered',
-        JSON.stringify({
-          pondId: 'pond-1',
-          userId: 'owner-1',
-          alert: { alertId: 'offline-alert' },
-        }),
+      expect(mockAlertsService.createAlert).toHaveBeenCalledWith(
+        expect.objectContaining({ pondId: 'pond-1', deviceId: 'offline-device' }),
       );
     });
   });
@@ -885,12 +1162,7 @@ describe('TelemetryService', () => {
       mockThresholdConfigRepo.find.mockResolvedValue([
         { metricName: 'DO', minValue: 4.0, maxValue: 8.0, isActive: true },
       ]);
-      mockRedisService.get = vi.fn().mockImplementation((key) => {
-        if (key.endsWith(':level')) return Promise.resolve('WARNING');
-        return Promise.resolve(null);
-      });
-      mockRedisService.set = vi.fn().mockResolvedValue('OK');
-      mockRedisService.setIfAbsent.mockResolvedValue(false); // Cooldown already exists
+      mockRedisService.reserveAlertCooldown.mockResolvedValue('escalated');
 
       // Gửi DO = 2.0 (nguy cấp, < 3.0 -> CRITICAL)
       await service.processTelemetryPayload({ deviceId: 'device-1', dissolvedOxygen: 2.0 });
@@ -903,5 +1175,65 @@ describe('TelemetryService', () => {
         }),
       );
     });
+  });
+  describe('waterLevel 1.2-1.8m boundary tests', () => {
+    const cases = [
+      { value: 0.89, direction: 'LOW', level: 'CRITICAL' },
+      { value: 1.10, direction: 'LOW', level: 'WARNING' },
+      { value: 1.20, direction: null, level: null },
+      { value: 1.50, direction: null, level: null },
+      { value: 1.80, direction: null, level: null },
+      { value: 1.90, direction: 'HIGH', level: 'WARNING' },
+      { value: 2.25, direction: 'HIGH', level: 'CRITICAL' },
+    ];
+
+    it.each(cases)(
+      'waterLevel=$value => $level $direction',
+      async ({ value, direction, level }) => {
+        const deviceId = 'waterlevel-test-device';
+        const pondId = 'waterlevel-test-pond';
+
+        mockThresholdConfigRepo.find.mockResolvedValue([
+          {
+            pondId,
+            metricName: 'waterLevel',
+            minValue: 1.2,
+            maxValue: 1.8,
+            isActive: true,
+          },
+        ]);
+
+        await service.evaluateThresholds(
+          {
+            deviceId,
+            pondId,
+            status: DeviceStatus.ONLINE,
+          } as any,
+          {
+            deviceId,
+            messageId: `waterlevel-boundary-${value}`,
+            waterLevel: value,
+          },
+        );
+
+        if (direction === null) {
+          expect(mockAlertsService.createThresholdAlert).not.toHaveBeenCalled();
+        } else {
+          expect(mockAlertsService.createThresholdAlert).toHaveBeenCalledTimes(1);
+          expect(mockAlertsService.createThresholdAlert).toHaveBeenCalledWith(
+            expect.objectContaining({
+              pondId,
+              deviceId,
+              metricName: 'waterLevel',
+              triggeredValue: value,
+              minValue: 1.2,
+              maxValue: 1.8,
+              direction,
+              alertLevel: level,
+            }),
+          );
+        }
+      },
+    );
   });
 });

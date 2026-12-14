@@ -18,6 +18,9 @@ import {
 import { Pond } from './entities/pond.entity.js';
 import { ThresholdConfig } from './entities/threshold-config.entity.js';
 import { ManualTestLog } from './entities/manual-test-log.entity.js';
+import { Farm } from '../farms/entities/farm.entity.js';
+import { User } from '../users/entities/user.entity.js';
+import { PondFarmerAssignment } from './entities/pond-farmer-assignment.entity.js';
 import { CreatePondDto } from './dto/create-pond.dto.js';
 import { UpdatePondDto } from './dto/update-pond.dto.js';
 import { FindPondsQueryDto } from './dto/find-ponds-query.dto.js';
@@ -28,12 +31,36 @@ import { UpdateManualTestLogDto } from './dto/update-manual-test-log.dto.js';
 import { FindManualTestLogsQueryDto } from './dto/find-manual-test-logs-query.dto.js';
 import { Role } from '../../common/enums/role.enum.js';
 import { RedisService } from '../../common/redis/redis.service.js';
+import { sanitizeUser } from '../../common/utils/sanitize-user.util.js';
+import {
+  assertPondAccess,
+  assertPondManager,
+} from '../../common/utils/pond-access.util.js';
 import {
   MessageOnlyResponse,
   PaginatedResponse,
   ThresholdMetricMetadata,
   ThresholdResponse,
 } from './dto/pond-response.dto.js';
+
+export const METRIC_DISPLAY_NAMES: Record<string, string> = {
+  dissolvedOxygen: 'Oxy hòa tan (DO)',
+  DO: 'Oxy hòa tan (DO)',
+  temperature: 'Nhiệt độ nước',
+  temp: 'Nhiệt độ nước',
+  pH: 'Độ pH',
+  ph: 'Độ pH',
+  salinity: 'Độ mặn',
+  turbidity: 'Độ đục',
+  waterLevel: 'Mực nước ao',
+  water_level: 'Mực nước ao',
+  nh3: 'Khí độc NH3',
+  no2: 'Khí độc NO2',
+};
+
+export const getMetricDisplayName = (name: string): string => {
+  return METRIC_DISPLAY_NAMES[name] || name;
+};
 
 @Injectable()
 export class PondsService {
@@ -44,6 +71,12 @@ export class PondsService {
     private readonly thresholdRepo: Repository<ThresholdConfig>,
     @InjectRepository(ManualTestLog)
     private readonly manualLogRepo: Repository<ManualTestLog>,
+    @InjectRepository(Farm)
+    private readonly farmRepo: Repository<Farm>,
+    @InjectRepository(User)
+    private readonly userRepo?: Repository<User>,
+    @InjectRepository(PondFarmerAssignment)
+    private readonly assignmentRepo?: Repository<PondFarmerAssignment>,
     @Optional()
     private readonly redisService?: RedisService,
   ) {}
@@ -56,6 +89,58 @@ export class PondsService {
         // Safe ignore cache deletion error
       }
     }
+  }
+
+  private get pondAccessDeps() {
+    return {
+      farmRepo: this.farmRepo,
+      assignmentRepo: this.assignmentRepo,
+    };
+  }
+
+  /**
+   * FARMERs can record measurements for ponds to which they are assigned, but
+   * editing or deleting the operational history remains a manager action.
+   */
+  private async assertManualLogManager(
+    pond: Pond,
+    currentUserId: string,
+    currentUserRole: Role,
+  ): Promise<void> {
+    await assertPondAccess(pond, currentUserId, currentUserRole, this.pondAccessDeps);
+    await assertPondManager(pond, currentUserId, currentUserRole, this.pondAccessDeps);
+  }
+
+  private sanitizePond(pond: Pond, currentUserRole?: Role): Pond {
+    const result: Record<string, unknown> = {
+      ...pond,
+      ...(pond.user ? { user: sanitizeUser(pond.user) } : {}),
+      ...(pond.farm
+        ? {
+            farm: {
+              farmId: pond.farm.farmId,
+              farmName: pond.farm.farmName,
+            },
+          }
+        : {}),
+    };
+    if (this.assignmentRepo && currentUserRole === Role.FARMER) {
+      delete result.farmerAssignments;
+    } else if (Array.isArray(pond.farmerAssignments)) {
+      result.farmerAssignments = pond.farmerAssignments.map((a) => ({
+        ...a,
+        ...(a.farmer ? { farmer: sanitizeUser(a.farmer) } : {}),
+      }));
+    }
+    return result as unknown as Pond;
+  }
+
+  private sanitizeManualLog(log: ManualTestLog): ManualTestLog {
+    if (!log.testedBy) return log;
+    return {
+      ...log,
+      testedBy: sanitizeUser(log.testedBy),
+    } as unknown as ManualTestLog;
   }
 
   // ==========================================
@@ -75,10 +160,30 @@ export class PondsService {
       throw new ConflictException('Tên ao nuôi đã tồn tại!');
     }
 
-    const targetUserId =
-      currentUserRole === Role.MANAGER && createPondDto.userId
-        ? createPondDto.userId
-        : currentUserId;
+    if (this.assignmentRepo && currentUserRole !== Role.ADMIN && currentUserRole !== Role.MANAGER)
+      throw new ForbiddenException('Chỉ MANAGER mới có quyền tạo ao nuôi!');
+    const targetUserId = (currentUserRole === Role.ADMIN ||
+      (!this.assignmentRepo && currentUserRole === Role.MANAGER)) && createPondDto.userId
+      ? createPondDto.userId
+      : currentUserId;
+
+    if (this.farmRepo && currentUserRole === Role.MANAGER) {
+      if (!createPondDto.farmId) {
+        throw new ForbiddenException(
+          'Quản lý chỉ được tạo ao nuôi trong các trang trại do mình quản lý!',
+        );
+      }
+      const farm = await this.farmRepo.findOneBy({ farmId: createPondDto.farmId });
+      if (!farm || farm.ownerId !== currentUserId) {
+        throw new ForbiddenException(
+          'Quản lý chỉ được tạo ao nuôi trong các trang trại do mình quản lý!',
+        );
+      }
+    } else if (this.farmRepo && createPondDto.farmId) {
+      const farm = await this.farmRepo.findOneBy({ farmId: createPondDto.farmId });
+      if (!farm) throw new NotFoundException('Không tìm thấy trại nuôi');
+      if (farm.ownerId !== targetUserId) throw new BadRequestException('Ao nuôi phải thuộc cùng chủ sở hữu với trại nuôi');
+    }
 
     const newPond = this.pondRepo.create({
       ...createPondDto,
@@ -93,11 +198,45 @@ export class PondsService {
     currentUserId: string,
     currentUserRole: Role,
   ): Promise<PaginatedResponse<Pond>> {
-    const { page = 1, limit = 10, search, status, userId } = query;
+    const { page = 1, limit = 10, search, status, userId, farmId } = query;
     const skip = (page - 1) * limit;
 
-    const effectiveUserId =
-      currentUserRole === Role.FARMER ? currentUserId : userId;
+    if (currentUserRole === Role.FARMER && this.assignmentRepo) {
+      const qb = this.pondRepo
+        .createQueryBuilder('pond')
+        .innerJoin('pond_farmer_assignments', 'assignment',
+          'assignment.pond_id = pond.pond_id AND assignment.farmer_id = :userId',
+          { userId: currentUserId })
+        .leftJoinAndSelect('pond.user', 'user')
+        .leftJoinAndSelect('pond.farm', 'farm')
+        .leftJoinAndSelect('pond.devices', 'devices')
+        .leftJoinAndSelect('pond.thresholdConfigs', 'thresholdConfigs');
+      if (search) qb.andWhere('pond.pondName ILIKE :search', { search: `%${search}%` });
+      if (status) qb.andWhere('pond.status = :status', { status });
+      if (farmId) qb.andWhere('pond.farmId = :farmId', { farmId });
+      const [data, total] = await qb.orderBy('pond.createdAt', 'DESC').skip(skip).take(limit).getManyAndCount();
+      return { data: data.map((pond) => this.sanitizePond(pond, currentUserRole)), total, page, limit, totalPages: Math.ceil(total / limit) };
+    }
+
+    if (currentUserRole === Role.MANAGER && this.assignmentRepo) {
+      const qb = this.pondRepo
+        .createQueryBuilder('pond')
+        .leftJoinAndSelect('pond.farm', 'farm')
+        .leftJoinAndSelect('pond.user', 'user')
+        .leftJoinAndSelect('pond.devices', 'devices')
+        .leftJoinAndSelect('pond.thresholdConfigs', 'thresholdConfigs')
+        .leftJoinAndSelect('pond.farmerAssignments', 'farmerAssignments')
+        .leftJoinAndSelect('farmerAssignments.farmer', 'farmer')
+        .andWhere('farm.owner_id = :currentUserId', { currentUserId });
+      if (search) qb.andWhere('pond.pondName ILIKE :search', { search: `%${search}%` });
+      if (status) qb.andWhere('pond.status = :status', { status });
+      if (farmId) qb.andWhere('pond.farmId = :farmId', { farmId });
+      const [data, total] = await qb.orderBy('pond.createdAt', 'DESC').skip(skip).take(limit).getManyAndCount();
+      return { data: data.map((pond) => this.sanitizePond(pond, currentUserRole)), total, page, limit, totalPages: Math.ceil(total / limit) };
+    }
+
+    const effectiveUserId = currentUserRole === Role.MANAGER && this.assignmentRepo ? currentUserId
+      : currentUserRole === Role.FARMER ? currentUserId : userId;
 
     let where: FindOptionsWhere<Pond>[] | FindOptionsWhere<Pond> = {};
 
@@ -106,12 +245,14 @@ export class PondsService {
         {
           pondName: ILike(`%${search}%`),
           ...(status ? { status } : {}),
+          ...(farmId ? { farmId } : {}),
           ...(effectiveUserId ? { userId: effectiveUserId } : {}),
         },
       ];
     } else {
       where = {
         ...(status ? { status } : {}),
+        ...(farmId ? { farmId } : {}),
         ...(effectiveUserId ? { userId: effectiveUserId } : {}),
       };
     }
@@ -120,8 +261,10 @@ export class PondsService {
       where,
       relations: {
         user: true,
+        farm: true,
         devices: true,
         thresholdConfigs: true,
+        farmerAssignments: { farmer: true },
       },
       order: { createdAt: 'DESC' },
       skip,
@@ -129,7 +272,7 @@ export class PondsService {
     });
 
     return {
-      data,
+      data: data.map((pond) => this.sanitizePond(pond, currentUserRole)),
       total,
       page,
       limit,
@@ -146,9 +289,11 @@ export class PondsService {
       where: { pondId },
       relations: {
         user: true,
+        farm: true,
         devices: true,
         thresholdConfigs: true,
         manualLogs: true,
+        farmerAssignments: { farmer: true },
       },
     });
 
@@ -156,11 +301,9 @@ export class PondsService {
       throw new NotFoundException(`Không tìm thấy ao nuôi với ID: ${pondId}`);
     }
 
-    if (currentUserRole === Role.FARMER && pond.userId !== currentUserId) {
-      throw new ForbiddenException('Bạn không có quyền truy cập ao nuôi này!');
-    }
+    await assertPondAccess(pond, currentUserId, currentUserRole, this.pondAccessDeps);
 
-    return pond;
+    return this.sanitizePond(pond, currentUserRole);
   }
 
   async updatePond(
@@ -175,8 +318,13 @@ export class PondsService {
       currentUserRole,
     );
 
-    if (updatePondDto.userId && currentUserRole === Role.MANAGER) {
+    await assertPondManager(pond, currentUserId, currentUserRole, this.pondAccessDeps);
+
+    if (updatePondDto.userId &&
+      (currentUserRole === Role.ADMIN ||
+        (!this.assignmentRepo && currentUserRole === Role.MANAGER))) {
       pond.userId = updatePondDto.userId;
+      delete (pond as Partial<Pond>).user;
     }
     if (
       updatePondDto.pondName !== undefined &&
@@ -210,8 +358,41 @@ export class PondsService {
     if (updatePondDto.capacity !== undefined) {
       pond.capacity = updatePondDto.capacity;
     }
+    if (updatePondDto.farmId !== undefined) {
+      if (updatePondDto.farmId === null) {
+        if (currentUserRole === Role.MANAGER) {
+          throw new ForbiddenException('Quản lý không được gỡ ao nuôi ra khỏi trang trại!');
+        }
+        pond.farmId = null;
+        // Clear preloaded ManyToOne relation so TypeORM persists farm_id = NULL instead of keeping the old farm.
+        pond.farm = null;
+      } else {
+        if (pond.farmId && pond.farmId !== updatePondDto.farmId) {
+          throw new ConflictException(
+            'Ao nuôi đã thuộc một trang trại khác! Vui lòng gỡ khỏi trại cũ trước khi gán.',
+          );
+        }
+        const farm = await this.farmRepo.findOneBy({ farmId: updatePondDto.farmId });
+        if (!farm) throw new NotFoundException('Không tìm thấy trại nuôi');
+        if (currentUserRole === Role.MANAGER && farm.ownerId !== currentUserId) {
+          throw new ForbiddenException(
+            'Quản lý chỉ được chuyển ao nuôi sang các trang trại do mình quản lý!',
+          );
+        }
+        const farmManagerId = farm.ownerId;
+        if (currentUserRole === Role.ADMIN && !farmManagerId) {
+          throw new BadRequestException('Không thể chuyển ao nuôi vào trại chưa được phân công Manager');
+        }
+        if (currentUserRole === Role.ADMIN && farmManagerId !== pond.userId) {
+          pond.userId = farmManagerId!;
+          delete (pond as Partial<Pond>).user;
+        }
+        pond.farmId = farm.farmId;
+        pond.farm = farm;
+      }
+    }
 
-    return await this.pondRepo.save(pond);
+    return this.sanitizePond(await this.pondRepo.save(pond));
   }
 
   async deletePond(
@@ -224,6 +405,7 @@ export class PondsService {
       currentUserId,
       currentUserRole,
     );
+    await assertPondManager(pond, currentUserId, currentUserRole, this.pondAccessDeps);
     await this.pondRepo.remove(pond);
     return { message: 'Xóa ao nuôi thành công!' };
   }
@@ -238,15 +420,17 @@ export class PondsService {
     currentUserId: string,
     currentUserRole: Role,
   ): Promise<ThresholdConfig> {
-    await this.findPondById(pondId, currentUserId, currentUserRole);
+    const pond = await this.findPondById(pondId, currentUserId, currentUserRole);
+    await assertPondManager(pond, currentUserId, currentUserRole, this.pondAccessDeps);
 
     const existingConfig = await this.thresholdRepo.findOne({
       where: { pondId, metricName: dto.metricName },
     });
 
     if (existingConfig) {
+      const metricLabel = getMetricDisplayName(dto.metricName);
       throw new ConflictException(
-        `Cấu hình ngưỡng cho thông số "${dto.metricName}" đã tồn tại trong ao nuôi này!`,
+        `Cấu hình ngưỡng cho thông số "${metricLabel}" đã tồn tại trong ao nuôi này!`,
       );
     }
 
@@ -303,7 +487,7 @@ export class PondsService {
         ...c,
         id: c.configId,
         parameterId: c.metricName,
-        parameterName: c.metricName,
+        parameterName: METRIC_DISPLAY_NAMES[c.metricName] ?? c.metricName,
         unit: meta.unit,
         color: meta.color,
         normalMin,
@@ -333,12 +517,9 @@ export class PondsService {
       );
     }
 
-    if (
-      currentUserRole === Role.FARMER &&
-      config.pond.userId !== currentUserId
-    ) {
-      throw new ForbiddenException('Bạn không có quyền chỉnh sửa cấu hình này!');
-    }
+    if (currentUserRole === Role.FARMER)
+      throw new ForbiddenException('FARMER không có quyền chỉnh sửa cấu hình ngưỡng!');
+    await assertPondManager(config.pond, currentUserId, currentUserRole, this.pondAccessDeps);
 
     const newMin = dto.minValue !== undefined ? dto.minValue : config.minValue;
     const newMax = dto.maxValue !== undefined ? dto.maxValue : config.maxValue;
@@ -377,12 +558,9 @@ export class PondsService {
       );
     }
 
-    if (
-      currentUserRole === Role.FARMER &&
-      config.pond.userId !== currentUserId
-    ) {
-      throw new ForbiddenException('Bạn không có quyền xóa cấu hình này!');
-    }
+    if (currentUserRole === Role.FARMER)
+      throw new ForbiddenException('FARMER không có quyền xóa cấu hình ngưỡng!');
+    await assertPondManager(config.pond, currentUserId, currentUserRole, this.pondAccessDeps);
 
     const pondId = config.pondId;
     await this.thresholdRepo.remove(config);
@@ -409,7 +587,7 @@ export class PondsService {
       testedAt: dto.testedAt ? new Date(dto.testedAt) : new Date(),
     });
 
-    return await this.manualLogRepo.save(log);
+    return this.sanitizeManualLog(await this.manualLogRepo.save(log));
   }
 
   async findManualLogsByPond(
@@ -453,7 +631,7 @@ export class PondsService {
     });
 
     return {
-      data,
+      data: data.map((log) => this.sanitizeManualLog(log)),
       total,
       page,
       limit,
@@ -480,11 +658,8 @@ export class PondsService {
       );
     }
 
-    if (currentUserRole === Role.FARMER && log.pond.userId !== currentUserId) {
-      throw new ForbiddenException('Bạn không có quyền truy cập bản ghi này!');
-    }
-
-    return log;
+    await assertPondAccess(log.pond, currentUserId, currentUserRole, this.pondAccessDeps);
+    return this.sanitizeManualLog(log);
   }
 
   async updateManualTestLog(
@@ -493,18 +668,19 @@ export class PondsService {
     currentUserId: string,
     currentUserRole: Role,
   ): Promise<ManualTestLog> {
-    const log = await this.findManualLogById(
-      logId,
-      currentUserId,
-      currentUserRole,
-    );
+    const log = await this.manualLogRepo.findOne({
+      where: { logId },
+      relations: { pond: true, testedBy: true },
+    });
+    if (!log) throw new NotFoundException(`Không tìm thấy bản ghi đo thủ công với ID: ${logId}`);
+    await this.assertManualLogManager(log.pond, currentUserId, currentUserRole);
 
     if (dto.nh3Value !== undefined) log.nh3Value = dto.nh3Value;
     if (dto.no2Value !== undefined) log.no2Value = dto.no2Value;
     if (dto.note !== undefined) log.note = dto.note;
     if (dto.testedAt !== undefined) log.testedAt = new Date(dto.testedAt);
 
-    return await this.manualLogRepo.save(log);
+    return this.sanitizeManualLog(await this.manualLogRepo.save(log));
   }
 
   async deleteManualTestLog(
@@ -512,12 +688,90 @@ export class PondsService {
     currentUserId: string,
     currentUserRole: Role,
   ): Promise<MessageOnlyResponse> {
-    const log = await this.findManualLogById(
-      logId,
-      currentUserId,
-      currentUserRole,
-    );
+    const log = await this.manualLogRepo.findOne({
+      where: { logId },
+      relations: { pond: true, testedBy: true },
+    });
+    if (!log) throw new NotFoundException(`Không tìm thấy bản ghi đo thủ công với ID: ${logId}`);
+    await this.assertManualLogManager(log.pond, currentUserId, currentUserRole);
     await this.manualLogRepo.remove(log);
     return { message: 'Xóa bản ghi đo thủ công thành công!' };
+  }
+
+  async assignFarmer(
+    pondId: string,
+    farmerId: string,
+    currentUserId: string,
+    currentUserRole: Role,
+  ): Promise<PondFarmerAssignment> {
+    if (currentUserRole !== Role.ADMIN && currentUserRole !== Role.MANAGER)
+      throw new ForbiddenException('Chỉ ADMIN hoặc MANAGER mới có quyền phân công FARMER');
+    const pond = await this.findPondById(pondId, currentUserId, currentUserRole);
+    await assertPondManager(pond, currentUserId, currentUserRole, this.pondAccessDeps);
+
+    // Strict scoping: Quản lý chỉ được gán các ao nuôi trong các trang trại do mình quản lý
+    if (currentUserRole === Role.MANAGER) {
+      if (!pond.farmId) {
+        throw new ForbiddenException(
+          'Quản lý chỉ được gán các ao nuôi trong các trang trại do mình quản lý cho các farmer!',
+        );
+      }
+      const farm = await this.farmRepo.findOneBy({ farmId: pond.farmId });
+      if (!farm || farm.ownerId !== currentUserId) {
+        throw new ForbiddenException(
+          'Quản lý chỉ được gán các ao nuôi trong các trang trại do mình quản lý cho các farmer!',
+        );
+      }
+    }
+
+    if (!this.userRepo || !this.assignmentRepo)
+      throw new ForbiddenException('Dịch vụ phân công FARMER chưa sẵn sàng');
+    const farmer = await this.userRepo.findOneBy({ userId: farmerId });
+    if (!farmer) throw new NotFoundException('Không tìm thấy FARMER');
+    if (farmer.role !== Role.FARMER && farmer.role !== Role.MANAGER)
+      throw new BadRequestException('Chỉ có thể phân công người dùng có vai trò Nông dân hoặc Quản lý');
+    if (currentUserRole === Role.MANAGER && farmer.role !== Role.FARMER)
+      throw new ForbiddenException('Quản lý chỉ có quyền phân công ao nuôi cho Nông dân (FARMER)!');
+    if (await this.assignmentRepo.exist({ where: { pondId, farmerId } }))
+      throw new ConflictException('FARMER đã được phân công cho ao nuôi này');
+    return this.assignmentRepo.save(this.assignmentRepo.create({ pondId, farmerId }));
+  }
+
+  async revokeFarmer(
+    pondId: string,
+    farmerId: string,
+    currentUserId: string,
+    currentUserRole: Role,
+  ): Promise<MessageOnlyResponse> {
+    if (currentUserRole !== Role.ADMIN && currentUserRole !== Role.MANAGER)
+      throw new ForbiddenException('Chỉ ADMIN hoặc MANAGER mới có quyền thu hồi phân công');
+    const pond = await this.findPondById(pondId, currentUserId, currentUserRole);
+    await assertPondManager(pond, currentUserId, currentUserRole, this.pondAccessDeps);
+
+    // Strict scoping: Quản lý chỉ được thu hồi phân công các ao nuôi trong các trang trại do mình quản lý
+    if (currentUserRole === Role.MANAGER) {
+      if (!pond.farmId) {
+        throw new ForbiddenException(
+          'Quản lý chỉ được thu hồi ao nuôi trong các trang trại do mình quản lý!',
+        );
+      }
+      const farm = await this.farmRepo.findOneBy({ farmId: pond.farmId });
+      if (!farm || farm.ownerId !== currentUserId) {
+        throw new ForbiddenException(
+          'Quản lý chỉ được thu hồi ao nuôi trong các trang trại do mình quản lý!',
+        );
+      }
+    }
+
+    if (!this.assignmentRepo)
+      throw new ForbiddenException('Dịch vụ phân công chưa sẵn sàng');
+    const assignment = await this.assignmentRepo.findOneBy({ pondId, farmerId });
+    if (assignment) {
+      await this.assignmentRepo.remove(assignment);
+    }
+    if (pond.userId === farmerId) {
+      await this.pondRepo.update(pondId, { userId: currentUserId });
+    }
+    return { message: 'Thu hồi phân công ao nuôi thành công!' };
   }
 }

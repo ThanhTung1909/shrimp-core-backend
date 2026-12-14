@@ -36,4 +36,9 @@ export class FindPondsQueryDto {
   @IsOptional()
   @IsUUID('4', { message: 'userId phải là chuỗi UUID v4 hợp lệ!' })
   userId?: string;
+
+  // Lọc theo trại nuôi
+  @IsOptional()
+  @IsUUID('4', { message: 'farmId phải là chuỗi UUID v4 hợp lệ!' })
+  farmId?: string;
 }

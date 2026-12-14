@@ -15,6 +15,7 @@ describe('P0-3 management authority cannot bypass manual unlock hierarchy', () =
   let target: User;
   let repo: any;
   let lockout: any;
+  let pondRepo: any;
   let users: UsersService;
   let store: Map<string, User>;
 
@@ -63,7 +64,15 @@ describe('P0-3 management authority cannot bypass manual unlock hierarchy', () =
       getState: vi.fn(async () => ({ attempts: 0, tempTtl: 0, pendingManual: false })),
       withUsersLock: vi.fn(), resetLoginFailureState: vi.fn(),
     };
-    users = new UsersService(repo, lockout);
+    const query = {
+      innerJoin: vi.fn(), leftJoin: vi.fn(), where: vi.fn(), andWhere: vi.fn(),
+      getExists: vi.fn(async () => true),
+    };
+    Object.values(query).forEach((method: any) => {
+      if (typeof method === 'function' && method !== query.getExists) method.mockReturnValue(query);
+    });
+    pondRepo = { createQueryBuilder: vi.fn(() => query) };
+    users = new UsersService(repo, lockout, pondRepo);
   });
 
   const create = (role: Role) => users.createUserByAdmin({
@@ -126,6 +135,12 @@ describe('P0-3 management authority cannot bypass manual unlock hierarchy', () =
     expect(store.has(targetId)).toBe(false);
   });
 
+  it('MANAGER cannot manage a FARMER outside farms they own', async () => {
+    pondRepo.createQueryBuilder().getExists.mockResolvedValueOnce(false);
+    await expect(users.deleteUser(targetId, actorId)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(repo.delete).not.toHaveBeenCalled();
+  });
+
   it('returns Forbidden and preserves the row if a delete target becomes ADMIN after authorization', async () => {
     repo.delete.mockImplementationOnce(async () => {
       target.role = Role.ADMIN;
@@ -152,8 +167,10 @@ describe('P0-3 management authority cannot bypass manual unlock hierarchy', () =
     expect(repo.update).toHaveBeenCalledWith({ userId: targetId }, expect.objectContaining({ role: Role.ADMIN }));
     const patch = repo.update.mock.calls[0][1];
     expect(patch).not.toHaveProperty('isLocked');
-        expect(result.isLocked).toBe(true);
-    expect(result.tokenVersion).toBe(12);
+    expect(store.get(targetId)?.isLocked).toBe(true);
+    expect(store.get(targetId)?.tokenVersion).toBe(12);
+    expect(result).not.toHaveProperty('isLocked');
+    expect(result).not.toHaveProperty('tokenVersion');
   });
 
   it('ADMIN can create ADMIN accounts using current database authority', async () => {
@@ -175,9 +192,10 @@ describe('P0-3 management authority cannot bypass manual unlock hierarchy', () =
     expect(criteria.role.value).toBe(Role.ADMIN);
     expect(typeof patch.tokenVersion).toBe('function');
     expect(patch.tokenVersion()).toBe('"token_version" + 1');
-    expect(result.tokenVersion).toBe(12);
+    expect(store.get(targetId)?.tokenVersion).toBe(12);
+    expect(result).not.toHaveProperty('tokenVersion');
     expect(patch).not.toHaveProperty('isLocked');
-      });
+  });
 
   it('rejects with Forbidden if a MANAGER update target became ADMIN after the authority lookup', async () => {
     repo.update.mockResolvedValueOnce({ affected: 0 });
