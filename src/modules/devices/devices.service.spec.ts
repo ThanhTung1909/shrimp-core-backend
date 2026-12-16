@@ -19,6 +19,7 @@ describe('DevicesService', () => {
   let mockFarmRepo: any;
   let mockAssignmentRepo: any;
   let mockAlertRepo: any;
+  let mockAlertsService: any;
 
   const adminId = '00000000-0000-0000-0000-000000000000';
   const managerId = '11111111-1111-1111-1111-111111111111';
@@ -70,12 +71,17 @@ describe('DevicesService', () => {
       save: vi.fn((data) => Promise.resolve(data)),
     };
 
+    mockAlertsService = {
+      createAlert: vi.fn((data) => Promise.resolve({ alertId: 'alert-1', ...data })),
+    };
+
     service = new DevicesService(
       mockDeviceRepo,
       mockPondRepo,
       mockFarmRepo,
       mockAssignmentRepo,
       mockAlertRepo,
+      mockAlertsService,
     );
   });
 
@@ -435,6 +441,44 @@ describe('DevicesService', () => {
 
       expect(result.status).toBe(DeviceStatus.MAINTENANCE);
       expect(mockDeviceRepo.save).toHaveBeenCalled();
+      expect(mockAlertsService.createAlert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          pondId,
+          deviceId,
+          metricName: 'THIẾT BỊ HỎNG',
+          triggeredValue: 0,
+          alertLevel: AlertLevel.CRITICAL,
+          status: AlertStatus.ACTIVE,
+        }),
+      );
+    });
+
+    it('nên fallback sang alertRepo khi AlertsService không được inject', async () => {
+      const standaloneService = new DevicesService(
+        mockDeviceRepo,
+        mockPondRepo,
+        mockFarmRepo,
+        mockAssignmentRepo,
+        mockAlertRepo,
+      );
+      const device = {
+        deviceId,
+        deviceName: 'Cảm biến DO',
+        macAddress: 'AA:BB:CC:DD:EE:11',
+        pondId,
+        status: DeviceStatus.ONLINE,
+        pond: { pondId, userId: farmerId },
+      };
+      mockDeviceRepo.findOne.mockResolvedValue(device);
+      mockAssignmentRepo.exist.mockResolvedValue(true);
+
+      await standaloneService.reportFault(
+        deviceId,
+        { reason: 'Hỏng đầu đo' },
+        farmerId,
+        Role.FARMER,
+      );
+
       expect(mockAlertRepo.create).toHaveBeenCalledWith(
         expect.objectContaining({
           pondId,
