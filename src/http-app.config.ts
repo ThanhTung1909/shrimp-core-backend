@@ -79,7 +79,19 @@ export function configureHttpApp(app: INestApplication): void {
     app.use('/api/docs-json', swaggerRateLimitMiddleware);
   }
 
-  app.enableCors();
+  const corsOrigins = (process.env.CORS_ORIGIN ?? '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+
+  if (corsOrigins.length > 0 && !corsOrigins.includes('*')) {
+    app.enableCors({
+      origin: corsOrigins,
+      credentials: true,
+    });
+  } else {
+    app.enableCors();
+  }
   app.useGlobalFilters(new AllExceptionsFilter());
   app.useGlobalInterceptors(
     new ClassSerializerInterceptor(reflector),

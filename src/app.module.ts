@@ -18,6 +18,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
 import { FarmsModule } from './modules/farms/farms.module.js';
 import { CropsModule } from './modules/crops/crops.module.js';
 import { AiRiskAlertsModule } from './modules/ai-risk-alerts/ai-risk-alerts.module.js';
+import { HealthController } from './health.controller.js';
 
 import { ScheduleModule } from '@nestjs/schedule';
 import { EsmsModule } from './common/esms/esms.module.js';
@@ -83,7 +84,7 @@ const httpOnlyMode = isHttpOnlyMode();
     // Module quản lý dữ liệu cảm biến chuỗi thời gian
     TelemetryModule,
   ],
-  controllers: [],
+  controllers: [HealthController],
   providers: !httpOnlyMode
     ? [{ provide: APP_GUARD, useClass: HttpThrottlerGuard }]
     : [],
