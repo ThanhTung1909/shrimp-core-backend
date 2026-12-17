@@ -450,6 +450,7 @@ describe('DevicesService', () => {
           alertLevel: AlertLevel.CRITICAL,
           status: AlertStatus.ACTIVE,
         }),
+        { excludeUserId: farmerId },
       );
     });
 

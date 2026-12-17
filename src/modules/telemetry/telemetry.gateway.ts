@@ -29,6 +29,7 @@ export interface TelemetryEventPayload {
 export interface AlertEventPayload {
   pondId?: string | null;
   userId?: string | null;
+  excludeUserId?: string | null;
   alert: any;
 }
 
@@ -388,10 +389,20 @@ export class TelemetryGateway
    * Một client thuộc nhiều room chỉ nhận một event.
    */
   async broadcastAlert(payload: AlertEventPayload) {
-    await this.broadcastAuthorized(payload.pondId, 'alert:triggered', payload.alert);
+    await this.broadcastAuthorized(
+      payload.pondId,
+      'alert:triggered',
+      payload.alert,
+      payload.excludeUserId ?? undefined,
+    );
   }
 
-  private async broadcastAuthorized(pondId: string | null | undefined, event: string, data: unknown) {
+  private async broadcastAuthorized(
+    pondId: string | null | undefined,
+    event: string,
+    data: unknown,
+    excludeUserId?: string,
+  ) {
     if (!this.server || !pondId) return;
     const normalizedPondId = pondId.trim().toLowerCase();
     const requiresPondSubscription = event === 'telemetry:new';
@@ -413,7 +424,8 @@ export class TelemetryGateway
           : [...localSockets.values()];
         await Promise.all(candidateSockets.map(async (socket) => {
           const authenticated = socket.data?.user;
-          if (!authenticated?.userId || !allowedIds.has(authenticated.userId) ||
+          if (!authenticated?.userId || (excludeUserId && authenticated.userId === excludeUserId) ||
+              !allowedIds.has(authenticated.userId) ||
               !socket.rooms.has(`user:${authenticated.userId}`) || socket.connected === false) return;
           const isSubscribedToPond =
             socket.rooms.has(`pond:${pondId}`) ||
@@ -468,7 +480,7 @@ export class TelemetryGateway
       const identities = new Map<string, Promise<Awaited<ReturnType<UsersService['findById']>>>>();
       await Promise.all([...adminSockets.values()].map(async (socket) => {
         const authenticated = socket.data?.user;
-        if (!authenticated?.userId || socket.connected === false) return;
+        if (!authenticated?.userId || (excludeUserId && authenticated.userId === excludeUserId) || socket.connected === false) return;
         let lookup = identities.get(authenticated.userId);
         if (!lookup) {
           lookup = this.usersService.findById(authenticated.userId);

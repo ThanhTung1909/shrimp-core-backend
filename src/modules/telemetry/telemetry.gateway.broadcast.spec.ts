@@ -176,4 +176,19 @@ describe('TelemetryGateway broadcastAuthorized & unsubscribe_pond', () => {
     await gateway.broadcastAlert({ pondId, alert: { alertId: 'alert-fault-2', pondId } });
     expect(adminSocket.emit).not.toHaveBeenCalled();
   });
+
+  it('skips delivering alert:triggered to excludeUserId (reporter) while still notifying other authorized users', async () => {
+    const reporterSocket = createMockSocket('sock-reporter', adminUser);
+    const farmerSocket = createMockSocket('sock-farmer-other', farmerUser);
+    socketsMap.set(reporterSocket.id, reporterSocket);
+    socketsMap.set(farmerSocket.id, farmerSocket);
+    syncAdapterRooms();
+
+    const alertPayload = { alertId: 'alert-fault-3', pondId, metricName: 'THIẾT BỊ HỎNG', alertLevel: 'CRITICAL' };
+    await gateway.broadcastAlert({ pondId, alert: alertPayload, excludeUserId: adminUser.userId });
+
+    expect(reporterSocket.emit).not.toHaveBeenCalled();
+    expect(farmerSocket.emit).toHaveBeenCalledTimes(1);
+    expect(farmerSocket.emit).toHaveBeenCalledWith('alert:triggered', alertPayload);
+  });
 });

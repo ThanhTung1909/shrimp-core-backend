@@ -447,7 +447,7 @@ export class DevicesService {
         };
 
         if (this.alertsService) {
-          await this.alertsService.createAlert(alertPayload);
+          await this.alertsService.createAlert(alertPayload, { excludeUserId: currentUserId });
         } else {
           const alert = this.alertRepo.create(alertPayload);
           await this.alertRepo.save(alert);
