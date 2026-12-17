@@ -29,6 +29,7 @@ export interface TelemetryEventPayload {
 export interface AlertEventPayload {
   pondId?: string | null;
   userId?: string | null;
+  excludeUserId?: string | null;
   alert: any;
 }
 
@@ -388,17 +389,28 @@ export class TelemetryGateway
    * Một client thuộc nhiều room chỉ nhận một event.
    */
   async broadcastAlert(payload: AlertEventPayload) {
-    await this.broadcastAuthorized(payload.pondId, 'alert:triggered', payload.alert);
+    await this.broadcastAuthorized(
+      payload.pondId,
+      'alert:triggered',
+      payload.alert,
+      payload.excludeUserId ?? undefined,
+    );
   }
 
-  private async broadcastAuthorized(pondId: string | null | undefined, event: string, data: unknown) {
+  private async broadcastAuthorized(
+    pondId: string | null | undefined,
+    event: string,
+    data: unknown,
+    excludeUserId?: string,
+  ) {
     if (!this.server || !pondId) return;
     const normalizedPondId = pondId.trim().toLowerCase();
+    const requiresPondSubscription = event === 'telemetry:new';
+    const localSockets = (this.server as unknown as { sockets?: Map<string, Socket> }).sockets;
 
     // 1. Deliver to authorized FARMER / MANAGER recipients via private user rooms
     try {
       const resolved = await this.recipientResolver.resolve(pondId);
-      const localSockets = (this.server as unknown as { sockets?: Map<string, Socket> }).sockets;
       if (localSockets instanceof Map) {
         // A user room can contain an old JWT session after tokenVersion changes.
         // Check every local socket before emitting; Redis delivers this event to
@@ -412,9 +424,9 @@ export class TelemetryGateway
           : [...localSockets.values()];
         await Promise.all(candidateSockets.map(async (socket) => {
           const authenticated = socket.data?.user;
-          if (!authenticated?.userId || !allowedIds.has(authenticated.userId) ||
+          if (!authenticated?.userId || (excludeUserId && authenticated.userId === excludeUserId) ||
+              !allowedIds.has(authenticated.userId) ||
               !socket.rooms.has(`user:${authenticated.userId}`) || socket.connected === false) return;
-          const requiresPondSubscription = event === 'telemetry:new';
           const isSubscribedToPond =
             socket.rooms.has(`pond:${pondId}`) ||
             socket.rooms.has(`pond:${normalizedPondId}`);
@@ -439,15 +451,36 @@ export class TelemetryGateway
       this.logger.error('[WS] Recipient resolution failed; farmer/manager events not emitted.');
     }
 
-    // 2. Deliver to ADMINs subscribed to this pond on their verified sockets
+    // 2. Deliver to ADMINs on their verified sockets:
+    //    - telemetry:new requires explicit pond subscription
+    //    - alert:triggered delivers to all connected verified ADMIN sockets
     try {
-      const admins = [...this.adminSubscriptions.values()].filter(
-        (entry) => entry.ponds.has(pondId) || entry.ponds.has(normalizedPondId),
-      );
+      const adminSockets = new Map<string, Socket>();
+      if (requiresPondSubscription) {
+        for (const entry of this.adminSubscriptions.values()) {
+          if (entry.ponds.has(pondId) || entry.ponds.has(normalizedPondId)) {
+            adminSockets.set(entry.socket.id, entry.socket);
+          }
+        }
+      } else {
+        if (localSockets instanceof Map) {
+          for (const socket of localSockets.values()) {
+            if (socket.data?.user?.role === Role.ADMIN) {
+              adminSockets.set(socket.id, socket);
+            }
+          }
+        }
+        for (const entry of this.adminSubscriptions.values()) {
+          if (entry.socket.data?.user?.role === Role.ADMIN) {
+            adminSockets.set(entry.socket.id, entry.socket);
+          }
+        }
+      }
+
       const identities = new Map<string, Promise<Awaited<ReturnType<UsersService['findById']>>>>();
-      await Promise.all(admins.map(async (entry) => {
-        const authenticated = entry.socket.data?.user;
-        if (!authenticated?.userId || entry.socket.connected === false) return;
+      await Promise.all([...adminSockets.values()].map(async (socket) => {
+        const authenticated = socket.data?.user;
+        if (!authenticated?.userId || (excludeUserId && authenticated.userId === excludeUserId) || socket.connected === false) return;
         let lookup = identities.get(authenticated.userId);
         if (!lookup) {
           lookup = this.usersService.findById(authenticated.userId);
@@ -455,12 +488,17 @@ export class TelemetryGateway
         }
         try {
           const current = await lookup;
-          if (current?.isActive && current.role === Role.ADMIN && current.tokenVersion === authenticated.tokenVersion &&
-              this.adminSubscriptions.get(entry.socket.id) === entry &&
-              (entry.ponds.has(pondId) || entry.ponds.has(normalizedPondId))) {
-            entry.socket.emit(event, data);
-            this.logger.log(`[WS] Emitted ${event} to ADMIN socket ${entry.socket.id} for pond ${pondId}`);
+          if (!current?.isActive || current.role !== Role.ADMIN || current.tokenVersion !== authenticated.tokenVersion) {
+            return;
           }
+          if (requiresPondSubscription) {
+            const currentEntry = this.adminSubscriptions.get(socket.id);
+            if (!currentEntry || !(currentEntry.ponds.has(pondId) || currentEntry.ponds.has(normalizedPondId))) {
+              return;
+            }
+          }
+          socket.emit(event, data);
+          this.logger.log(`[WS] Emitted ${event} to ADMIN socket ${socket.id} for pond ${pondId}`);
         } catch {
           this.logger.warn('[WS] ADMIN authorization lookup failed; event not emitted.');
         }

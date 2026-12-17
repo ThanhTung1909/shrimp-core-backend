@@ -5,6 +5,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -13,6 +14,7 @@ import { Pond } from '../ponds/entities/pond.entity.js';
 import { Farm } from '../farms/entities/farm.entity.js';
 import { PondFarmerAssignment } from '../ponds/entities/pond-farmer-assignment.entity.js';
 import { Alert } from '../alerts/entities/alert.entity.js';
+import { AlertsService } from '../alerts/alerts.service.js';
 import { CreateDeviceDto } from './dto/create-device.dto.js';
 import { UpdateDeviceDto } from './dto/update-device.dto.js';
 import { AssignPondDto } from './dto/assign-pond.dto.js';
@@ -47,6 +49,8 @@ export class DevicesService {
     private readonly assignmentRepo: Repository<PondFarmerAssignment>,
     @InjectRepository(Alert)
     private readonly alertRepo: Repository<Alert>,
+    @Optional()
+    private readonly alertsService?: AlertsService,
   ) {}
 
   private assertSupportedRole(role: Role): void {
@@ -432,7 +436,7 @@ export class DevicesService {
     if (device.pondId) {
       try {
         const reasonText = dto.reason?.trim() || 'Thiết bị gặp sự cố/hư hỏng';
-        const alert = this.alertRepo.create({
+        const alertPayload = {
           pondId: device.pondId,
           deviceId: device.deviceId,
           metricName: 'THIẾT BỊ HỎNG',
@@ -440,8 +444,14 @@ export class DevicesService {
           alertLevel: AlertLevel.CRITICAL,
           status: AlertStatus.ACTIVE,
           message: `Báo cáo sự cố thiết bị [${device.deviceName}]: ${reasonText}`,
-        });
-        await this.alertRepo.save(alert);
+        };
+
+        if (this.alertsService) {
+          await this.alertsService.createAlert(alertPayload, { excludeUserId: currentUserId });
+        } else {
+          const alert = this.alertRepo.create(alertPayload);
+          await this.alertRepo.save(alert);
+        }
       } catch (err) {
         this.logger.error('Không thể tạo cảnh báo khi báo thiết bị hỏng:', err);
       }

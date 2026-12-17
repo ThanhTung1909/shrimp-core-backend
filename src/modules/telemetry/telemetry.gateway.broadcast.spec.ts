@@ -145,4 +145,50 @@ describe('TelemetryGateway broadcastAuthorized & unsubscribe_pond', () => {
     await gateway.broadcastTelemetry({ pondId, data: { messageId: 'msg-5' } });
     expect(adminSocket.emit).not.toHaveBeenCalled();
   });
+
+  it('delivers alert:triggered once to connected ADMIN even when not subscribed to pond room', async () => {
+    const adminSocket = createMockSocket('sock-admin', adminUser);
+    socketsMap.set(adminSocket.id, adminSocket);
+    syncAdapterRooms();
+
+    const alertPayload = { alertId: 'alert-fault-1', pondId, metricName: 'THIẾT BỊ HỎNG', alertLevel: 'CRITICAL' };
+    await gateway.broadcastAlert({ pondId, alert: alertPayload });
+
+    expect(adminSocket.emit).toHaveBeenCalledTimes(1);
+    expect(adminSocket.emit).toHaveBeenCalledWith('alert:triggered', alertPayload);
+
+    // Also verify no duplicate emit when ADMIN is explicitly subscribed to the pond
+    adminSocket.emit.mockClear();
+    await gateway.handleSubscribePond(adminSocket, { pondId });
+    syncAdapterRooms();
+
+    await gateway.broadcastAlert({ pondId, alert: alertPayload });
+    expect(adminSocket.emit).toHaveBeenCalledTimes(1);
+    expect(adminSocket.emit).toHaveBeenCalledWith('alert:triggered', alertPayload);
+  });
+
+  it('does not deliver alert:triggered to revoked ADMIN socket', async () => {
+    const staleAdmin = { ...adminUser, tokenVersion: 0 };
+    const adminSocket = createMockSocket('sock-admin-stale', staleAdmin);
+    socketsMap.set(adminSocket.id, adminSocket);
+    syncAdapterRooms();
+
+    await gateway.broadcastAlert({ pondId, alert: { alertId: 'alert-fault-2', pondId } });
+    expect(adminSocket.emit).not.toHaveBeenCalled();
+  });
+
+  it('skips delivering alert:triggered to excludeUserId (reporter) while still notifying other authorized users', async () => {
+    const reporterSocket = createMockSocket('sock-reporter', adminUser);
+    const farmerSocket = createMockSocket('sock-farmer-other', farmerUser);
+    socketsMap.set(reporterSocket.id, reporterSocket);
+    socketsMap.set(farmerSocket.id, farmerSocket);
+    syncAdapterRooms();
+
+    const alertPayload = { alertId: 'alert-fault-3', pondId, metricName: 'THIẾT BỊ HỎNG', alertLevel: 'CRITICAL' };
+    await gateway.broadcastAlert({ pondId, alert: alertPayload, excludeUserId: adminUser.userId });
+
+    expect(reporterSocket.emit).not.toHaveBeenCalled();
+    expect(farmerSocket.emit).toHaveBeenCalledTimes(1);
+    expect(farmerSocket.emit).toHaveBeenCalledWith('alert:triggered', alertPayload);
+  });
 });

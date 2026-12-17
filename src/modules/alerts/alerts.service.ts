@@ -39,10 +39,13 @@ export class AlertsService {
     private readonly notificationDispatcher?: NotificationDispatcherService,
   ) {}
 
-  async createAlert(alertData: Partial<Alert>): Promise<Alert> {
+  async createAlert(
+    alertData: Partial<Alert>,
+    options?: { excludeUserId?: string },
+  ): Promise<Alert> {
     const alert = this.alertRepo.create(alertData);
     const saved = await this.alertRepo.save(alert);
-    await this.publishAlertTriggered(saved);
+    await this.publishAlertTriggered(saved, options?.excludeUserId);
     return saved;
   }
 
@@ -69,11 +72,14 @@ export class AlertsService {
    * Persist-first outbox boundary for alert consumers. Notification dispatch is
    * intentionally performed only by AlertNotificationListener after this event.
    */
-  async publishAlertTriggered(alert: Alert): Promise<void> {
+  async publishAlertTriggered(alert: Alert, excludeUserId?: string): Promise<void> {
     try {
+      const payload = excludeUserId
+        ? { pondId: alert.pondId, alert, excludeUserId }
+        : { pondId: alert.pondId, alert };
       await this.redisService.publish(
         'alert:triggered',
-        JSON.stringify({ pondId: alert.pondId, alert }),
+        JSON.stringify(payload),
       );
     } catch {
       // The alert is durable even when Redis is transiently unavailable; do
