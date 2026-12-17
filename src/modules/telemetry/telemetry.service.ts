@@ -569,10 +569,14 @@ export class TelemetryService implements OnModuleInit {
     deviceId: string,
     query: QueryTelemetryDto,
   ): Promise<{ data: TelemetryData[]; total: number }> {
-    const { startDate, endDate, limit = 100, page = 1 } = query;
+    const { startDate, endDate, limit = 100, page = 1, isBuffered } = query;
     const skip = (page - 1) * limit;
 
     const whereConditions: any = { deviceId };
+
+    if (typeof isBuffered === 'boolean') {
+      whereConditions.isBuffered = isBuffered;
+    }
 
     if (startDate && endDate) {
       whereConditions.recordedAt = Between(new Date(startDate), new Date(endDate));

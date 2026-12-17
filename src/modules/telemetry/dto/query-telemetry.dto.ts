@@ -1,5 +1,5 @@
-import { IsOptional, IsDateString, IsInt, Min, Max } from 'class-validator';
-import { Type } from 'class-transformer';
+import { IsOptional, IsDateString, IsInt, Min, Max, IsBoolean } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
 
 export class QueryTelemetryDto {
   @IsOptional()
@@ -9,6 +9,15 @@ export class QueryTelemetryDto {
   @IsOptional()
   @IsDateString()
   endDate?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => {
+    if (value === 'true' || value === true) return true;
+    if (value === 'false' || value === false) return false;
+    return value;
+  })
+  @IsBoolean()
+  isBuffered?: boolean;
 
   @IsOptional()
   @Type(() => Number)
